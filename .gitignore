@@ -1,0 +1,28 @@
+__pycache__/
+*.pyc
+dist/
+target/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.venv/
+.idea/
+.vscode/
+.DS_Store
+
+# Clipboard history, migration backups and diagnostics stay on this machine
+*.sqlite3
+*.sqlite3-*
+*.sqlite
+*.db
+*.db-*
+*.log
+integration-backup.json
+rust-migration.json
+code-helper-ready
+*.before-rust.jsonc
+*.before.jsonc

@@ -1,0 +1,48 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+      GSK_RENDERER: cairo
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install development and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libgtk-4-dev libsqlite3-dev xvfb dbus-x11 python3-gi gir1.2-gtk-3.0 libxtst6 openbox nodejs
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+      - name: Format and lint
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Unit tests and embedded adapter
+        run: |
+          cargo test --locked
+          node tests/test_code_helper.js
+          python3 tools/build_code_helper.py --check
+      - name: Clipboard integration
+        run: |
+          cargo build --locked
+          /usr/bin/python3 tests/run_isolated.py /usr/bin/Xvfb tests/test_rust_runtime.py
+      - name: Window stacking and native drag
+        env:
+          WINV_TEST_WM: /usr/bin/openbox
+        run: /usr/bin/python3 tests/run_isolated.py /usr/bin/Xvfb tests/test_rust_window_manager.py

@@ -1,0 +1,7 @@
+[build]
+jobs = 1
+
+[env]
+# Predictable, small software-rendering path for this compact utility.
+# An explicit GSK_RENDERER from the user still takes precedence.
+GSK_RENDERER = { value = "cairo", force = false }

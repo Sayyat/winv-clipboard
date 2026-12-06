@@ -1,0 +1,13 @@
+{
+  "name": "winv-clipboard",
+  "displayName": "WinV Clipboard terminal support",
+  "description": "Paste one clipboard emoji with a terminal-only trailing space, without executing a command.",
+  "publisher": "sayat",
+  "version": "0.2.2",
+  "engines": { "vscode": "^1.85.0" },
+  "main": "./extension.js",
+  "activationEvents": ["onCommand:winvClipboard.pasteTerminalEmoji"],
+  "contributes": {
+    "commands": [{ "command": "winvClipboard.pasteTerminalEmoji", "title": "WinV: Paste terminal emoji" }]
+  }
+}
