@@ -68,7 +68,7 @@ impl Item {
     }
     pub fn matches(&self, query: &str) -> bool {
         self.as_text()
-            .unwrap_or("Сурет image")
+            .unwrap_or("Image сурет")
             .to_lowercase()
             .contains(&query.to_lowercase())
     }
@@ -151,11 +151,11 @@ impl Tab {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Recent => "Жақында",
-            Self::Emoji => "Эмодзи",
-            Self::Kaomoji => "Каомодзи",
-            Self::Symbol => "Символдар",
-            Self::Clipboard => "Буфер",
+            Self::Recent => "Recent",
+            Self::Emoji => "Emoji",
+            Self::Kaomoji => "Kaomoji",
+            Self::Symbol => "Symbols",
+            Self::Clipboard => "Clipboard",
         }
     }
     pub fn icon(self) -> &'static str {

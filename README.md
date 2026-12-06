@@ -1,66 +1,126 @@
-# WinV Clipboard 0.3.1 — Rust
+# WinV Clipboard
 
-Linux-ке арналған натив GTK4 панелі: соңғы таңдаулар, эмодзи, каомодзи,
-символдар және алмасу буферінің тарихы. Негізгі бағдарлама Rust-та жазылған;
-іске қосу үшін Python қажет емес. Каталогтар офлайн, аккаунт пен GIF сервисі жоқ.
+[![Checks](https://github.com/Sayyat/winv-clipboard/actions/workflows/check.yml/badge.svg)](https://github.com/Sayyat/winv-clipboard/actions/workflows/check.yml)
 
-**Win+V** панельді ашады. Элементті басу немесе Enter оны алдыңғы терезеге қояды.
-Қоюдан кейін панель ашық қалады. Фокус басқа терезеге ауысқанда, Esc немесе
-Win+V басқанда жабылады. Ctrl+Tab / Ctrl+Shift+Tab қойындыларды ауыстырады.
-Қою кезіндегі уақытша фокус ауысуы панельді басқа терезенің артына жібермейді.
-Панель мәтінді жауып тұрса, жоғарғы «WinV Clipboard» жолағынан ұстап жылжытыңыз.
-Панельді қайта ашқанда соңғы орны сақталады; бағдарлама қайта іске қосылғанда
-алғашқы орналасу қайтадан тінтуір тұрған орынға байланысты таңдалады.
+**English** · [Қазақша](README.kk.md)
 
-- Жақында: соңғы 60 эмодзи, каомодзи және символ таңдауы.
-- Эмодзи: Unicode 17.0, 3 944 тізбек; қазақша, орысша, ағылшынша іздеу.
-- Каомодзи: 128 таңдау.
-- Символдар: 793 таңдау.
-- Буфер: 100 мәтін/PNG жазбасы, әр элемент 8 MiB, жалпы 48 MiB шегі.
+A native, offline emoji and clipboard panel for Linux, built with Rust and GTK4.
+Press **Super+V** (the Windows key + V), pick an item, and paste it into the
+application you were using. No account, cloud sync, GIF service or browser engine.
+Python is not required to run the application.
 
-Өзімізден қою тарихқа қайта жазбайды, бұрынғы жазбалардың ретін өзгертпейді.
-VS Code кеңейтімі терминалға қойылған жеке эмодзиге бір бос орын қосады;
-редактор мен іздеу өрісінде мәтін өзгермейді. Басқа танылған терминалдарда да
-эмодзиден кейін бос орын қосылады. Кеңейтім Enter жібермейді.
+## Features
 
-## Құрастыру және орнату
+| Tab | Contents |
+| --- | --- |
+| Recent | Your last 60 emoji, kaomoji and symbol selections |
+| Emoji | 3,944 Unicode 17.0 sequences, with English names and multilingual search |
+| Kaomoji | 128 text faces in seven categories |
+| Symbols | 793 punctuation, currency, mathematical and other symbols |
+| Clipboard | Searchable plain-text and PNG history, up to 100 items |
+
+The interface, category labels and default catalog names are in English. Emoji
+search also understands Kazakh and Russian keywords. Catalogs are bundled and
+loaded on demand; the picker creates at most 96 tiles per page.
+
+The panel stays visible after pasting, so you can insert several items without
+reopening it. Drag the **WinV Clipboard** title area if it covers your text. Its
+position is remembered until the service restarts. Clicking another application,
+pressing **Esc**, or pressing **Super+V** again closes it.
+
+**Enter** picks the first search result. **Ctrl+Tab** and **Ctrl+Shift+Tab** switch
+tabs. Clicking an item pastes it into the original target window.
+
+Selections from this panel do not create or reorder clipboard-history entries.
+Recent emoji, kaomoji and symbol choices are stored separately. External copies
+are captured normally, including a value you previously picked from the panel.
+
+## Install
+
+Build dependencies on Ubuntu 24.04:
 
 ```sh
+sudo apt install build-essential pkg-config libgtk-4-dev libsqlite3-dev
 cargo build --locked --release
 ./target/release/winv-clipboard --install
-winv-clipboard --status
 ```
 
-GTK4 4.8+, GLib 2.80+, SQLite және X11 қажет. Толық тәуелділіктер мен осы
-машинадағы `tools/cargo-local.sh` тәсілі: [BUILD.md](docs/BUILD.md).
-Қазір GNOME/X11 — тексерілген орта. Өзге X11 орталарында shortcut қолмен
-бапталуы мүмкін. Wayland және macOS бекенді әзірге жоқ. Windows жоспарланбаған.
+Installation is per-user and does not need root. The installer sets up login
+autostart and GNOME's Super+V shortcut. For another X11 desktop, bind the shortcut
+to `~/.local/bin/winv-clipboard --toggle` in your desktop's keyboard settings.
 
-Орнату пайдаланушы каталогында өтеді. Бұрынғы дерекқор, таңдаулар және Python
-файлдары сақталады. Қайту: `~/.local/share/winv-clipboard/bin/winv-clipboard --rollback`.
-Бағдарлама GNOME Shell-ды қайта іске қоспайды.
-
-## Rust үйрену
-
-[Қазақша оқу нұсқаулығы](docs/LEARN_RUST.md) кодты оқу ретін, ownership,
-`enum`, `Result`, `Rc`, `Weak`, `RefCell`, `OnceCell` және асинхронды буфер
-оқуды осы жобадағы мысалдармен түсіндіреді.
+Runtime requirements: **GTK 4.8+, GLib 2.80+, SQLite, X11 and a session D-Bus**.
+A color emoji font such as Noto Color Emoji is recommended. See the
+[build guide](docs/BUILD.md) for dependencies, packages and isolated tests.
 
 ```sh
-cargo test
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+winv-clipboard --status
+winv-clipboard --quit
+winv-clipboard --background
 ```
 
-`src/model.rs` — түрлер мен қою ережесі; `history.rs` — SQLite;
-`catalog.rs` — кейін жүктелетін офлайн деректер; `x11.rs` — фокус пен пернелер;
-`app.rs` — GTK интерфейсі мен clipboard қызметі; `install.rs` — орнату/қайту.
-VS Code-тың шағын JS адаптері `code_helper/` ішінде. Python нұсқасының
-[құжаттамасы мен бастапқы файлдары](legacy/python/README.md) салыстыру және көшіру тесттері үшін `legacy/python/` ішінде сақталған.
+## Desktop support
 
-GitHub Actions форматтауды, Clippy, Rust тесттерін, VS Code адаптерін және
-виртуалды экрандағы clipboard/терезе тесттерін орындайды. Толық іске қосу
-командалары [BUILD.md](docs/BUILD.md) ішінде.
+| Environment | Status |
+| --- | --- |
+| GNOME on X11 | Tested, with automatic shortcut setup |
+| Other X11 desktops | Shared backend; configure the shortcut manually; Openbox is used for stacking and drag tests |
+| Wayland | Not implemented; global capture and automatic paste need a separate backend |
+| macOS | No backend yet; a possible future port |
+| Windows | Outside the project scope |
 
-Деректер атрибуциясы: [data/SOURCES.md](data/SOURCES.md),
-[Unicode лицензиясы](data/UNICODE-LICENSE.txt).
+A small local [VS Code extension](code_helper/) handles terminal emoji insertion.
+It appends one ASCII space to a single emoji **only in the integrated terminal**,
+working around overlapping glyphs. Editor and search-field text stays unchanged.
+Recognized standalone terminals also receive a trailing space after emoji. The
+app never sends Enter. It preserves plain text and PNG, rather than rich-text
+formatting or file-manager copy operations.
+
+## Local data
+
+History lives in `$XDG_DATA_HOME/winv-clipboard/history.sqlite3` (normally
+`~/.local/share/winv-clipboard/`). The directory uses `0700` permissions and the
+database uses `0600`. Storage is limited to 100 entries, 8 MiB per item and 48 MiB
+overall. Clipboard text is not logged. The app has no network client or telemetry.
+
+The Rust installer preserves existing history and the archived Python install.
+For a migrated installation, restore the previous launchers with:
+
+```sh
+~/.local/share/winv-clipboard/bin/winv-clipboard --rollback
+```
+
+The application runs separately from GNOME Shell and does not restart it.
+
+## Development and learning
+
+Read [Learning Rust with this project](docs/LEARN_RUST.md)
+([Қазақша](docs/LEARN_RUST.kk.md)) for a module walkthrough and exercises.
+English is the primary language for maintained documentation and interface text;
+translations and multilingual catalog keywords are welcome.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+node tests/test_code_helper.js
+python3 tools/build_code_helper.py --check
+```
+
+| Module | Responsibility |
+| --- | --- |
+| `src/model.rs` | Data types, search and paste rules |
+| `src/history.rs` | Compatible SQLite storage |
+| `src/catalog.rs` | Lazy offline catalogs |
+| `src/x11.rs` | Focus, stacking, placement and keystrokes |
+| `src/app.rs` | GTK interface and clipboard service |
+| `src/install.rs` | Per-user installation and rollback |
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the [build guide](docs/BUILD.md) for the
+full checks. GitHub Actions runs formatting, Clippy, Rust tests, adapter checks,
+and clipboard/window-manager integration on an isolated display. The
+[Python reference](legacy/python/README.md) is archived for comparison and
+migration tests.
+
+Catalog sources and third-party terms: [data/SOURCES.md](data/SOURCES.md) and
+[Unicode License](data/UNICODE-LICENSE.txt).

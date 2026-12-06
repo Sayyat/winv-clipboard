@@ -1,117 +1,127 @@
-# Осы жоба арқылы Rust үйрену
+# Learning Rust with this project
 
-Бұл бағдарламадағы негізгі тізбек:
+**English** · [Қазақша](LEARN_RUST.kk.md)
+
+The application has two distinct data paths:
 
 ```text
-сырттан көшіру → GDK Clipboard → Item → History → SQLite
-панельден таңдау → Item → paste_plan → GDK Clipboard → X11 пернелері
+external copy → GDK Clipboard → Item → History → SQLite
+panel selection → Item → paste_plan → GDK Clipboard → X11 keystrokes
 ```
 
-Екі жолдың бөлек болуы әдейі жасалған: панельден таңдау `record_copy` әдісін
-шақырмайды. Осылайша эмодзи мен бұрынғы мәтін тарихқа қайта жазылмайды.
+A panel selection never calls `record_copy`. Keeping these paths separate stops
+our own selections from creating or reordering clipboard-history entries.
 
-## 1. Алдымен деректер түрлерін оқыңыз
+## 1. Start with the data types
 
-[`src/model.rs`](../src/model.rs) файлынан бастаңыз. Ол GTK немесе SQLite-ты
-білмейді, сондықтан тілдің негіздерін интерфейс кодынан бөлек көруге болады.
+Read [`src/model.rs`](../src/model.rs) first. It has no GTK or SQLite dependency
+in its logic, so you can study the language without handling interface events.
 
 ```rust
 pub enum ClipKind { Text, Image }
 ```
 
-`enum` мүмкін мәндерді шектейді. `match` барлық нұсқаны өңдеуді талап етеді.
-`"imgae"` сияқты қате жолдың орнына компилятор тексеретін `ClipKind::Image`
-қолданылады. `Option<&str>` мәтіннің болмауын, `Result<Item>` операцияның
-сәтсіз аяқталуын бөлек көрсетеді.
+An `enum` restricts a value to known variants, and `match` requires you to handle
+them. The compiler catches a misspelled variant instead of accepting a string
+such as `"imgae"`. `Option<&str>` represents text that might be absent;
+`Result<Item>` represents an operation that can fail.
 
-`String` мәтіннің жадын иеленеді. `&str` — бар мәтінге уақытша сілтеме.
-`Vec<u8>` мәтіннің UTF-8 байттарын немесе PNG деректерін иеленеді.
-`Item::text("Сәлем")?` жаңа элемент жасайды; `?` қатені шақырған функцияға береді.
-`item.as_text()` байттарды көшірмей оқуға мүмкіндік береді.
-
-Орындап көріңіз:
+A `String` owns its text allocation. An `&str` borrows existing text. A `Vec<u8>`
+owns the UTF-8 bytes of text or the bytes of a PNG image. `Item::text("Hello")?`
+creates an item; `?` returns an error to the caller if creation fails.
+`item.as_text()` reads the text without copying its bytes.
 
 ```sh
 ./tools/cargo-local.sh test model::tests
 ```
 
-Жаттығу: жаңа терминалдың WM_CLASS атауын `is_terminal` тізіміне қосып, оның
-`paste_plan` нәтижесіне тест жазыңыз. Өзге бағдарламаларда бос орын
-қосылмайтынын да тексеріңіз.
+Exercise: add a terminal's WM_CLASS name to `is_terminal` and test its
+`paste_plan`. Check that emoji spacing does not affect other applications.
 
-## 2. Өзгертуге рұқсатты түсіну
+## 2. Understand borrowing and mutation
 
-[`src/history.rs`](../src/history.rs) ішіндегі `record_copy(&mut self, ...)`
-дерекқор транзакциясын ашады. `&mut self` — осы уақытта нысанға ерекше өзгерту
-рұқсаты қажет деген сөз. `items(&self, ...)` тек ортақ сілтеме алады.
-Бұл барлық `&self` әдісі өзгеріссіз дегенді білдірмейді: SQLite ішкі күйін
-`&self` арқылы да өзгерте алады; API келісімін әдіс атауы мен құжаттамадан оқыңыз.
+In [`src/history.rs`](../src/history.rs), `record_copy(&mut self, ...)` opens a
+database transaction. `&mut self` requires exclusive access to the object while
+that method runs. `items(&self, ...)` accepts a shared reference.
 
-SQLite кестелері Python нұсқасымен бірдей. `Item` идентификаторы SHA-256 арқылы
-`kind + NUL + data` байттарынан есептеледі. Сондықтан тіл ауысса да бұрынғы
-элементтер мен соңғы таңдаулар сақталады.
+A shared reference does not guarantee that every operation is read-only: SQLite
+can modify its internal state through an `&self` API. Read each method's contract
+and name rather than inferring all behavior from its receiver.
+
+The SQLite tables are compatible with the Python reference. Item IDs are SHA-256
+hashes of `kind + NUL + data`, so switching implementations preserves existing
+items and recent choices.
 
 ```sh
 ./tools/cargo-local.sh test history::tests
 ```
 
-Жаттығу: `recent_choices` 60 жазбадан аспайтынын тексеретін тест қосыңыз.
-Нақты буферіңізге тиіспеңіз: тест үшін `tempfile::tempdir()` қолданыңыз.
+Exercise: test that `recent_choices` never exceeds 60 entries. Use
+`tempfile::tempdir()` rather than your actual clipboard directory.
 
-## 3. Каталог және кейін жүктеу
+## 3. Explore lazy catalogs
 
-[`src/catalog.rs`](../src/catalog.rs) JSON файлдарын `include_str!` арқылы
-орындалатын файлға енгізеді. `OnceCell<Vec<Choice>>` JSON-ды бірінші сұрауда ғана
-талдайды, одан кейін сол нәтижеге сілтеме қайтарады. Іске қосылғанда барлық
-3 944 эмодзи үшін виджет жасалмайды. Панель бір бетте ең көбі 96 элемент салады.
+[`src/catalog.rs`](../src/catalog.rs) embeds JSON through `include_str!`.
+`OnceCell<Vec<Choice>>` decodes a catalog on its first request and returns a
+reference to the same collection afterward. Startup does not create a widget for
+each of the 3,944 emoji. The picker displays at most 96 tiles per page.
 
-Жаттығу: `Choice::matches` әдісіне бірнеше сөзден тұратын қазақша іздеу тестін
-қосыңыз. Каталог форматын өзгерткенде `Deserialize` пен тесттерді бірге қараңыз.
+English is the display language. Kazakh and Russian annotations remain in the
+search keywords, so changing the display name does not remove multilingual
+search or alter the inserted Unicode sequence.
 
-## 4. GTK оқиғалары және ортақ күй
+Exercise: add a search example with several words to the existing catalog test.
+When changing the JSON format, review the `Deserialize` type and its checks.
 
-[`src/app.rs`](../src/app.rs) GTK-ның негізгі ағынында жұмыс істейді.
+## 4. Follow GTK events and shared state
 
-- `Rc<State>` бір ағын ішіндегі ортақ иелікті береді.
-- `Weak<State>` callback-тың терезе жабылған соң нысанды тірі ұстамауына көмектеседі.
-- `Cell<T>` шағын `Copy` мәндерін өзгертеді, мысалы белсенді қойындыны.
-- `RefCell<T>` компиляция кезінде емес, орындау кезінде borrow ережесін тексереді.
-- `OnceCell<Ui>` терезені алғашқы Win+V басылғанда жасайды.
+[`src/app.rs`](../src/app.rs) runs on GTK's main thread:
 
-`RefCell` borrow-ын `.await` арқылы ұстамаңыз. Мысалы, `capture` алдымен буферді
-асинхронды оқиды, содан кейін ғана `history.borrow_mut()` алады. Қайта кіретін
-GTK callback-тары кезінде де borrow қысқа болуы керек. `tick` транзакцияны
-`take()` арқылы уақытша шығарып алып өңдейді.
+- `Rc<State>` shares ownership within that thread.
+- `Weak<State>` lets callbacks refer to state without keeping it alive forever.
+- `Cell<T>` updates small `Copy` values, such as the active tab.
+- `RefCell<T>` enforces borrowing rules at runtime.
+- `OnceCell<Ui>` builds the window only when you first press Super+V.
 
-`generation` ескі асинхронды оқудың жаңа буфер мазмұнын басып кетуіне жол бермейді.
-`clipboard.is_local()` біздің өзіміз жариялаған мазмұнды таниды; сырттан дәл сол
-эмодзиді қайта көшіру тарихқа қалыпты қосылады.
+Do not hold a `RefCell` borrow across `.await`. For example, `capture` reads the
+clipboard asynchronously before calling `history.borrow_mut()`. Keep borrows
+short around GTK calls as well, because a call can dispatch another callback.
+`tick` uses `take()` to move a transaction out while processing it.
 
-Жаттығу: `capture` пен `begin_paste` ішіндегі generation мәнінің қалай
-өзгеретінін қағазға сызыңыз. Өзіміз таңдаған мәтін неге `record_copy`-ға түспейді?
+The `generation` counter rejects an outdated asynchronous read after the
+clipboard changes. `clipboard.is_local()` recognizes content published by this
+application. An external copy of that same emoji is still an ordinary copy.
 
-## 5. X11 және қою күй машинасы
+Exercise: trace `generation` through `capture` and `begin_paste`. Explain why a
+panel selection does not reach `record_copy`.
 
-[`src/x11.rs`](../src/x11.rs) X11 хаттамасын `x11rb` арқылы қолданады. Бұл жобаның
-Rust кодында `unsafe` тыйым салынған. GTK және басқа тәуелділіктер өз іштерінде
-FFI қолдануы мүмкін; тыйым біздің crate кодына қатысты.
+## 5. Read the X11 paste state machine
 
-`Transaction.phase` үш кезеңнен өтеді: нысанаға фокус күту, қою, панельге қайту.
-Тек `_NET_ACTIVE_WINDOW` қасиетін тексеру жеткіліксіз: нақты пернетақта фокусының
-сол терезенің ішінде екенін де тексереміз. Пайдаланушы үшінші терезеге ауысса,
-панель оның фокусын тартып алмайды.
+[`src/x11.rs`](../src/x11.rs) uses `x11rb` for checked X11 protocol requests.
+This crate forbids `unsafe` in its own Rust code. GTK and other dependencies can
+still use FFI internally; the restriction applies to this crate.
 
-VS Code ішіндегі терминал мен редактор бір терезені бөліседі. Оларды кішкентай
-[`code_helper/extension.js`](../code_helper/extension.js) адаптері ажыратады.
-Негізгі бағдарлама Rust-та; VS Code кеңейтімі редактордың JavaScript API-ін
-қолданады. Терминал эмодзиге ғана бір ASCII бос орынды бірге жібереді, Enter
-жібермейді. Бұл жаңа эмодзилердің терминалда жабысып көрінуін айналып өтеді.
+`Transaction.phase` progresses through waiting for target focus, delivering the
+paste shortcut and returning focus to the panel. `_NET_ACTIVE_WINDOW` alone does
+not prove keyboard focus: the app also checks that the actual input focus lies
+inside the target. Switching to a third window cancels the transaction without
+stealing focus back.
 
-## 6. Орнату және толық тексеру
+The panel's above-window state is requested through an EWMH client message,
+keeping it visible during the temporary focus transfer. A GTK `WindowHandle`
+provides native dragging. The service remembers the panel position until restart.
 
-[`src/install.rs`](../src/install.rs) орындалатын файлды, shortcut пен autostart
-файлын орнатады. Алдыңғы launcher файлдары жеке backup-та сақталады.
-[`src/main.rs`](../src/main.rs) CLI аргументтерін осы қабаттарға бағыттайды.
+VS Code's editor and terminal share one top-level window. The small
+[`code_helper/extension.js`](../code_helper/extension.js) adapter uses VS Code's
+JavaScript API to distinguish them. A terminal emoji receives one trailing ASCII
+space in the same insertion; the adapter never sends Enter. Other input fields
+receive the original text.
+
+## 6. Build, test and install
+
+[`src/install.rs`](../src/install.rs) installs the binary, shortcut and autostart
+entry, keeping previous launchers in a private migration backup.
+[`src/main.rs`](../src/main.rs) routes command-line arguments to those modules.
 
 ```sh
 ./tools/cargo-local.sh fmt --check
@@ -121,9 +131,10 @@ VS Code ішіндегі терминал мен редактор бір тер�
 /usr/bin/python3 tests/run_isolated.py /path/to/Xvfb tests/test_rust_runtime.py
 ```
 
-Соңғы командадағы Python тек тәуелсіз тест нысанасын жасайды. Орнатылған Rust
-қызметі Python-ды қажет етпейді. UI кодын өзгерткенде бөлек Xvfb дисплейін
-қолданыңыз: ол негізгі терезелеріңіздің фокусын ауыстырмайды.
+The Python harness provides an independent external paste target. The installed
+Rust application does not need Python. Run UI checks on a separate Xvfb display
+to avoid changing focus in your working desktop. See [BUILD.md](BUILD.md) for
+window-manager and VS Code integration checks.
 
-Ұсынылатын оқу реті: `model` → `history` → `catalog` → `x11` → `app` → `install`.
-Бірден бүкіл интерфейсті түсінуге тырыспай, әр модульдегі тестті өзгертіп көріңіз.
+Suggested reading order: `model` → `history` → `catalog` → `x11` → `app` →
+`install`. Try changing a small existing test before taking on the whole UI.

@@ -255,10 +255,10 @@ impl State {
         handle.set_child(Some(&title));
         handle.set_hexpand(true);
         handle.set_cursor_from_name(Some("grab"));
-        handle.set_tooltip_text(Some("Мәтінді жапса, осы жерден ұстап жылжытыңыз"));
+        handle.set_tooltip_text(Some("Drag here to move the panel away from your text"));
         let close = gtk::Button::from_icon_name("window-close-symbolic");
         close.add_css_class("flat");
-        close.set_tooltip_text(Some("Жабу · Esc"));
+        close.set_tooltip_text(Some("Close · Esc"));
         let weak = Rc::downgrade(self);
         close.connect_clicked(move |_| {
             if let Some(s) = weak.upgrade() {
@@ -287,7 +287,7 @@ impl State {
         }
         content.append(&toolbar);
         let search = gtk::SearchEntry::new();
-        search.set_placeholder_text(Some("Іздеу…"));
+        search.set_placeholder_text(Some("Search…"));
         content.append(&search);
         let category = gtk::ComboBoxText::new();
         content.append(&category);
@@ -475,7 +475,7 @@ impl State {
             button.set_active(t == tab);
         }
         ui.category.remove_all();
-        ui.category.append(Some(""), "Барлық санат");
+        ui.category.append(Some(""), "All categories");
         if let Some(kind) = tab.kind() {
             for category in self.catalog.categories(kind) {
                 ui.category.append(Some(&category), &category);
@@ -523,7 +523,7 @@ impl State {
                     row_content.append(&picture);
                 }
                 let delete = gtk::Button::from_icon_name("user-trash-symbolic");
-                delete.set_tooltip_text(Some("Тарихтан өшіру"));
+                delete.set_tooltip_text(Some("Delete from history"));
                 delete.set_valign(gtk::Align::Center);
                 let id = item.id.clone();
                 let application = self.application.clone();
@@ -537,7 +537,7 @@ impl State {
             let count = items.len();
             *ui.items.borrow_mut() = items;
             ui.stack.set_visible_child_name("history");
-            ui.footer.set_text(&format!("{count} жазба · Esc — жабу"));
+            ui.footer.set_text(&format!("{count} items · Esc to close"));
             ui.previous.set_visible(false);
             ui.next.set_visible(false);
         } else {
@@ -578,9 +578,9 @@ impl State {
             *ui.choices.borrow_mut() = visible;
             ui.stack.set_visible_child_name("picker");
             ui.footer.set_text(&if count == 0 {
-                "Ештеңе табылмады".into()
+                "No results".into()
             } else {
-                format!("{count} таңба · {}/{}", self.page.get() + 1, max_page + 1)
+                format!("{count} choices · {}/{}", self.page.get() + 1, max_page + 1)
             });
             ui.previous.set_visible(max_page > 0);
             ui.next.set_visible(max_page > 0);
@@ -625,7 +625,7 @@ impl State {
         let panel = self.panel_xid().context("Panel has no X11 surface")?;
         let target = self.target.get();
         if target <= 1 || target == panel {
-            bail!("Қоюға арналған терезе табылмады");
+            bail!("No target window is available for paste");
         }
         let (item, shortcut) = paste_plan(
             &item,
@@ -697,7 +697,7 @@ impl State {
             return Ok(false);
         }
         if now > tx.deadline {
-            bail!("Терезе фокусын ауыстыру уақыты аяқталды");
+            bail!("Timed out while transferring window focus");
         }
         if now >= tx.ready {
             match tx.phase {

@@ -25,17 +25,14 @@ for line in (source / 'emoji-test.txt').read_text().splitlines():
     value = ''.join(chr(int(code, 16)) for code in match[1].split())
     name = match[2]
     keywords = [name]
-    title = name
     for language, lookup in annotations.items():
         found = lookup.get(value) or lookup.get(value.replace('\ufe0f', ''), {})
         keywords.extend(found.get('default', []))
         keywords.extend(found.get('tts', []))
-        if language == 'kk' and found.get('tts'):
-            title = found['tts'][0]
-    entries.append([value, group, title, ' '.join(dict.fromkeys(keywords))])
+    entries.append([value, group, name, ' '.join(dict.fromkeys(keywords))])
 
 destination.mkdir(exist_ok=True)
-(destination / 'emoji.json').write_text(json.dumps({'version': '17.0', 'entries': entries},
+(destination / 'emoji.json').write_text(json.dumps({'version': '17.0', 'entries': entries, 'language': 'en'},
     ensure_ascii=False, separators=(',', ':')) + '\n')
 (destination / 'UNICODE-LICENSE.txt').write_bytes((source / 'UNICODE-LICENSE.txt').read_bytes())
 print('Bundled emoji:', len(entries))

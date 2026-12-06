@@ -15,7 +15,8 @@ struct EmojiFile {
     entries: Vec<(String, String, String, String)>,
 }
 
-fn group_label(group: &str) -> &str {
+// Keep Kazakh category searches available while displaying English labels.
+fn group_alias(group: &str) -> &str {
     match group {
         "Smileys & Emotion" => "Жүздер мен сезімдер",
         "People & Body" => "Адамдар мен қимылдар",
@@ -44,9 +45,9 @@ impl Catalog {
                     .map(|(text, group, name, keywords)| Choice {
                         kind,
                         text,
-                        category: group_label(&group).into(),
+                        category: group.clone(),
                         name,
-                        keywords: format!("{keywords} {group}"),
+                        keywords: format!("{keywords} {}", group_alias(&group)),
                     })
                     .collect()
             }),
@@ -94,6 +95,10 @@ mod tests {
         assert_eq!(c.entries(ChoiceKind::Emoji).len(), 3944);
         assert_eq!(c.entries(ChoiceKind::Kaomoji).len(), 128);
         assert_eq!(c.entries(ChoiceKind::Symbol).len(), 793);
+        assert_eq!(c.entries(ChoiceKind::Emoji)[0].name, "grinning face");
+        assert_eq!(c.categories(ChoiceKind::Emoji)[0], "Smileys & Emotion");
+        assert_eq!(c.categories(ChoiceKind::Kaomoji)[0], "Happy");
+        assert_eq!(c.categories(ChoiceKind::Symbol)[0], "Punctuation");
         for text in ["👩‍💻", "👍🏽", "🇰🇿", "❤️", "🫠"] {
             assert!(c.is_emoji(text));
         }
