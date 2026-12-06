@@ -537,7 +537,10 @@ impl State {
             let count = items.len();
             *ui.items.borrow_mut() = items;
             ui.stack.set_visible_child_name("history");
-            ui.footer.set_text(&format!("{count} items · Esc to close"));
+            ui.footer.set_text(&format!(
+                "{count} {} · Esc to close",
+                if count == 1 { "item" } else { "items" }
+            ));
             ui.previous.set_visible(false);
             ui.next.set_visible(false);
         } else {
@@ -580,7 +583,12 @@ impl State {
             ui.footer.set_text(&if count == 0 {
                 "No results".into()
             } else {
-                format!("{count} choices · {}/{}", self.page.get() + 1, max_page + 1)
+                format!(
+                    "{count} {} · {}/{}",
+                    if count == 1 { "choice" } else { "choices" },
+                    self.page.get() + 1,
+                    max_page + 1
+                )
             });
             ui.previous.set_visible(max_page > 0);
             ui.next.set_visible(max_page > 0);
