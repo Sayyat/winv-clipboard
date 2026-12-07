@@ -92,11 +92,19 @@ fn check_gnome(preferences: &Preferences) -> Result<()> {
                 .unwrap_or_default();
             for (shortcut, _) in &wanted {
                 if values.iter().any(|raw| same_accelerator(raw, *shortcut)) {
-                    let summary = schema
-                        .key(&key)
-                        .summary()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| key.to_string());
+                    let summary = if id.starts_with("org.freedesktop.ibus") {
+                        if id.ends_with(".emoji") && key == "hotkey" {
+                            "IBus Emoji".into()
+                        } else {
+                            "IBus input shortcuts".into()
+                        }
+                    } else {
+                        schema
+                            .key(&key)
+                            .summary()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| key.to_string())
+                    };
                     bail!("{} is already used by {summary}", shortcut.label());
                 }
             }
@@ -360,7 +368,10 @@ impl Native {
                 .check();
             if result.is_err() {
                 self.release(&done);
-                bail!("A requested shortcut is already in use by another application");
+                bail!(
+                    "The {} shortcut is already in use by another application",
+                    if tab.is_some() { "Emoji" } else { "panel" }
+                );
             }
             done.push((*key, *mods, *tab));
         }
