@@ -1,6 +1,6 @@
 [package]
 name = "winv-clipboard"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.92"
 description = "A native offline emoji and clipboard panel for Linux"
@@ -8,6 +8,7 @@ description = "A native offline emoji and clipboard panel for Linux"
 [dependencies]
 anyhow = "1"
 gio = { version = "0.22", features = ["v2_80"] }
+glib-unix = "0.22"
 gtk = { package = "gtk4", version = "0.11.5", features = ["v4_8"] }
 gdk-x11 = { package = "gdk4-x11", version = "0.11.4" }
 rusqlite = "0.38"

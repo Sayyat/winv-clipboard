@@ -1,6 +1,7 @@
 //! GTK owns one main thread. Rc shares state on that thread; Weak callbacks
 //! prevent widgets/timers from keeping the application alive after shutdown.
 use crate::{catalog::Catalog, history::History, model::*, x11::Backend};
+use crate::{preferences::Preferences, settings_ui::SettingsUi, shortcuts::Shortcuts};
 use anyhow::{Context, Result, bail};
 use gtk::{gdk, glib, prelude::*};
 use std::{
@@ -27,12 +28,17 @@ pub struct State {
     transaction: RefCell<Option<Transaction>>,
     timer: RefCell<Option<glib::SourceId>>,
     panel_position: Cell<Option<(i32, i32)>>,
+    preferences: RefCell<Preferences>,
+    shortcuts: Rc<Shortcuts>,
+    settings_window: OnceCell<Rc<SettingsUi>>,
+    settings_warning: RefCell<Option<String>>,
 }
 struct Ui {
     window: gtk::ApplicationWindow,
     search: gtk::SearchEntry,
     category: gtk::ComboBoxText,
-    buttons: Vec<gtk::ToggleButton>,
+    buttons: Vec<(Tab, gtk::ToggleButton)>,
+    toolbar: gtk::Box,
     stack: gtk::Stack,
     rows: gtk::ListBox,
     grid: gtk::FlowBox,
@@ -61,6 +67,16 @@ impl State {
             );
         }
         let directory = crate::data_directory();
+        let (preferences, warning) = match Preferences::load(&Preferences::path()) {
+            Ok(p) => (p, None),
+            Err(error) => (
+                Preferences::default(),
+                Some(format!(
+                    "Could not load settings; defaults are in use. {error}"
+                )),
+            ),
+        };
+        let shortcuts = Shortcuts::new()?;
         let state = Rc::new(Self {
             application: application.clone(),
             _hold: application.hold(),
@@ -79,6 +95,22 @@ impl State {
             transaction: RefCell::new(None),
             timer: RefCell::new(None),
             panel_position: Cell::new(None),
+            preferences: RefCell::new(preferences),
+            shortcuts,
+            settings_window: OnceCell::new(),
+            settings_warning: RefCell::new(warning),
+        });
+        if let Err(error) = state.shortcuts.apply(&state.preferences.borrow()) {
+            *state.settings_warning.borrow_mut() = Some(error.to_string());
+            eprintln!("WinV shortcuts: {error}");
+        }
+        let weak = Rc::downgrade(&state);
+        state.shortcuts.watch(move |tab| {
+            if let Some(state) = weak.upgrade()
+                && let Err(error) = state.toggle_for(tab)
+            {
+                state.error(&error.to_string());
+            }
         });
         let weak = Rc::downgrade(&state);
         state.clipboard.connect_changed(move |_| {
@@ -160,22 +192,49 @@ impl State {
 
     pub fn status(&self) -> serde_json::Value {
         serde_json::json!({"running":true,"version":env!("CARGO_PKG_VERSION"),"engine":"rust",
-            "items":self.history.borrow().count().unwrap_or(0),"display":"x11", "tabs":Tab::ALL.map(Tab::key),
+            "items":self.history.borrow().count().unwrap_or(0),"display":"x11", "tabs":self.preferences.borrow().visible().iter().map(|tab|tab.key()).collect::<Vec<_>>(),
             "catalog_loaded":self.catalog.loaded(),"code_helper_ready":crate::data_directory().join("code-helper-ready").is_file(),
             "visible":self.ui.get().is_some_and(|ui| ui.window.is_visible()),"active_tab":self.tab.get().key(),
-            "pasting":self.pasting.get()})
+            "pasting":self.pasting.get(),"preferences":*self.preferences.borrow(),
+            "settings_visible":self.settings_window.get().is_some_and(|ui|ui.window.is_visible()),
+            "shortcut_backend":self.shortcuts.backend(),"settings_warning":*self.settings_warning.borrow()})
     }
 
     pub fn toggle(self: &Rc<Self>) {
+        if let Err(error) = self.toggle_for(None) {
+            self.error(&error.to_string());
+        }
+    }
+    pub fn toggle_for(self: &Rc<Self>, requested: Option<Tab>) -> Result<()> {
+        if self
+            .settings_window
+            .get()
+            .is_some_and(|ui| ui.window.is_visible())
+        {
+            self.settings_window.get().unwrap().window.present();
+            return Ok(());
+        }
+        let tab = requested.unwrap_or(self.preferences.borrow().default_tab);
+        if !self.preferences.borrow().is_visible(tab) {
+            bail!("The {} tab is hidden. Enable it in Settings.", tab.label());
+        }
         if self.ui.get().is_some_and(|ui| ui.window.is_visible()) {
+            if requested.is_some() && self.tab.get() != tab {
+                self.cancel();
+                self.ui.get().unwrap().search.set_text("");
+                self.set_tab(tab);
+                self.ui.get().unwrap().window.present();
+                self.ui.get().unwrap().search.grab_focus();
+                return Ok(());
+            }
             self.hide(true);
-            return;
+            return Ok(());
         }
         self.target.set(self.backend.active().unwrap_or(0));
         *self.target_class.borrow_mut() = self.backend.class(self.target.get()).unwrap_or_default();
         self.ensure_ui();
         let ui = self.ui.get().unwrap();
-        self.set_tab(Tab::Clipboard);
+        self.set_tab(tab);
         ui.search.set_text("");
         ui.window.present();
         if let Some(xid) = self.panel_xid() {
@@ -190,6 +249,70 @@ impl State {
             let _ = self.backend.activate(xid);
         }
         ui.search.grab_focus();
+        Ok(())
+    }
+    pub fn show_settings(self: &Rc<Self>) {
+        if !self.ui.get().is_some_and(|ui| ui.window.is_visible())
+            && !self
+                .settings_window
+                .get()
+                .is_some_and(|ui| ui.window.is_visible())
+        {
+            self.target.set(self.backend.active().unwrap_or(0));
+            *self.target_class.borrow_mut() =
+                self.backend.class(self.target.get()).unwrap_or_default();
+        }
+        self.hide(false);
+        let editor = self.settings_window.get_or_init(|| {
+            let weak = Rc::downgrade(self);
+            SettingsUi::new(
+                &self.application,
+                self.preferences.borrow().clone(),
+                move |preferences| {
+                    weak.upgrade()
+                        .context("The application has closed")?
+                        .apply_preferences(preferences)
+                },
+            )
+        });
+        editor.present(
+            self.preferences.borrow().clone(),
+            self.settings_warning.borrow().as_deref(),
+        );
+    }
+    fn apply_preferences(&self, mut preferences: Preferences) -> Result<()> {
+        preferences.normalize()?;
+        let checkpoint = self.shortcuts.checkpoint()?;
+        self.shortcuts.apply(&preferences)?;
+        if let Err(error) = preferences.save(&Preferences::path()) {
+            self.shortcuts
+                .restore(checkpoint)
+                .context("Could not restore shortcuts after a settings write error")?;
+            return Err(error.context("Could not save settings; previous shortcuts restored"));
+        }
+        *self.preferences.borrow_mut() = preferences;
+        self.settings_warning.borrow_mut().take();
+        if let Some(ui) = self.ui.get() {
+            self.rebuilding.set(true);
+            let preferences = self.preferences.borrow();
+            let mut previous: Option<&gtk::ToggleButton> = None;
+            for entry in &preferences.tabs {
+                if let Some((_, button)) = ui.buttons.iter().find(|(tab, _)| *tab == entry.tab) {
+                    ui.toolbar.reorder_child_after(button, previous);
+                    button.set_visible(entry.visible);
+                    previous = Some(button);
+                }
+            }
+            let tab = if preferences.is_visible(self.tab.get()) {
+                self.tab.get()
+            } else {
+                preferences.default_tab
+            };
+            drop(preferences);
+            self.rebuilding.set(false);
+            self.set_tab(tab);
+        }
+        Ok(())
     }
     fn panel_xid(&self) -> Option<u32> {
         self.ui
@@ -242,6 +365,7 @@ impl State {
             .default_height(600)
             .resizable(false)
             .build();
+        window.add_css_class("winv-panel");
         let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
         content.set_margin_top(12);
         content.set_margin_bottom(12);
@@ -266,11 +390,22 @@ impl State {
             }
         });
         header.append(&handle);
+        let settings = gtk::Button::from_icon_name("emblem-system-symbolic");
+        settings.add_css_class("flat");
+        settings.set_tooltip_text(Some("Settings"));
+        let weak = Rc::downgrade(self);
+        settings.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.show_settings();
+            }
+        });
+        header.append(&settings);
         header.append(&close);
         content.append(&header);
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         let mut buttons = Vec::new();
-        for tab in Tab::ALL {
+        for entry in &self.preferences.borrow().tabs {
+            let tab = entry.tab;
             let button = gtk::ToggleButton::with_label(tab.label());
             button.set_hexpand(true);
             button.set_tooltip_text(Some(tab.label()));
@@ -283,7 +418,8 @@ impl State {
                 }
             });
             toolbar.append(&button);
-            buttons.push(button);
+            button.set_visible(entry.visible);
+            buttons.push((tab, button));
         }
         content.append(&toolbar);
         let search = gtk::SearchEntry::new();
@@ -329,7 +465,7 @@ impl State {
         content.append(&bottom);
         window.set_child(Some(&content));
         let provider = gtk::CssProvider::new();
-        provider.load_from_data("window { border-radius: 14px; } .emoji-tile { font-family: 'Noto Color Emoji', sans-serif; font-size: 25px; padding: 8px; min-width: 32px; min-height: 36px; } .text-tile { font-size: 17px; padding: 8px; min-height: 36px; }");
+        provider.load_from_data("window.winv-panel { border-radius: 14px; } .emoji-tile { font-family: 'Noto Color Emoji', sans-serif; font-size: 25px; padding: 8px; min-width: 32px; min-height: 36px; } .text-tile { font-size: 17px; padding: 8px; min-height: 36px; }");
         gtk::style_context_add_provider_for_display(
             &gtk::prelude::WidgetExt::display(&window),
             &provider,
@@ -341,6 +477,7 @@ impl State {
                 search: search.clone(),
                 category: category.clone(),
                 buttons,
+                toolbar,
                 stack,
                 rows: rows.clone(),
                 grid: grid.clone(),
@@ -440,11 +577,10 @@ impl State {
             if (key == gdk::Key::Tab || key == gdk::Key::ISO_Left_Tab)
                 && modifiers.contains(gdk::ModifierType::CONTROL_MASK)
             {
-                s.set_tab(
-                    s.tab
-                        .get()
-                        .next(modifiers.contains(gdk::ModifierType::SHIFT_MASK)),
-                );
+                s.set_tab(s.preferences.borrow().cycle(
+                    s.tab.get(),
+                    modifiers.contains(gdk::ModifierType::SHIFT_MASK),
+                ));
                 return glib::Propagation::Stop;
             }
             if key == gdk::Key::Down
@@ -471,8 +607,8 @@ impl State {
             return;
         };
         self.rebuilding.set(true);
-        for (button, t) in ui.buttons.iter().zip(Tab::ALL) {
-            button.set_active(t == tab);
+        for (t, button) in &ui.buttons {
+            button.set_active(*t == tab);
         }
         ui.category.remove_all();
         ui.category.append(Some(""), "All categories");
@@ -789,8 +925,14 @@ pub fn run(arguments: &[String]) -> glib::ExitCode {
         };
         if args.iter().any(|a| a == "--status") {
             command.print_literal(&format!("{}\n", s.status()));
+        } else if args.iter().any(|a|a=="--settings") {
+            s.show_settings();
         } else if !args.iter().any(|a| a == "--background") {
-            s.toggle();
+            let tab=if args.iter().any(|a|a=="--emoji"){Some(Tab::Emoji)} else if let Some(index)=args.iter().position(|a|a=="--tab") {
+                let tab=args.get(index+1).and_then(|s|s.to_str()).and_then(Tab::parse);
+                if tab.is_none(){command.printerr_literal("Choose a tab: recent, emoji, kaomoji, symbol or clipboard\n");return glib::ExitCode::FAILURE;}tab
+            }else{None};
+            if let Err(error)=s.toggle_for(tab){command.printerr_literal(&format!("{error}\n"));return glib::ExitCode::FAILURE;}
         }
         glib::ExitCode::SUCCESS
     });

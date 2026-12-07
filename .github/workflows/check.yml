@@ -24,7 +24,7 @@ jobs:
       - name: Install development and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libgtk-4-dev libsqlite3-dev xvfb dbus-x11 python3-gi gir1.2-gtk-3.0 libxtst6 openbox nodejs
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libgtk-4-dev libsqlite3-dev xvfb dbus-x11 python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core gsettings-desktop-schemas gnome-settings-daemon-common libxtst6 openbox nodejs
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
@@ -46,3 +46,9 @@ jobs:
         env:
           WINV_TEST_WM: /usr/bin/openbox
         run: /usr/bin/python3 tests/run_isolated.py /usr/bin/Xvfb tests/test_rust_window_manager.py
+      - name: Native settings and shortcuts
+        env:
+          WINV_TEST_WM: /usr/bin/openbox
+        run: /usr/bin/python3 tests/run_isolated.py /usr/bin/Xvfb tests/test_rust_settings.py
+      - name: GNOME shortcut configuration
+        run: /usr/bin/python3 tests/run_isolated.py /usr/bin/Xvfb tests/test_gnome_shortcuts.py

@@ -11,8 +11,6 @@ use std::{
     thread,
     time::Duration,
 };
-const BINDING: &str =
-    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/winv-clipboard/";
 #[derive(Serialize, Deserialize)]
 struct SavedFile {
     path: PathBuf,
@@ -23,6 +21,12 @@ struct SavedFile {
 struct Backup {
     files: Vec<SavedFile>,
     command: Option<String>,
+    #[serde(default)]
+    binding: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    shortcuts: Option<crate::shortcuts::GnomeSnapshot>,
     paths: Vec<String>,
 }
 fn config() -> PathBuf {
@@ -61,24 +65,9 @@ fn atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 fn settings() -> Option<(gio::Settings, gio::Settings)> {
-    let source = gio::SettingsSchemaSource::default()?;
-    let media = source.lookup("org.gnome.settings-daemon.plugins.media-keys", true)?;
-    let binding = source.lookup(
-        "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding",
-        true,
-    )?;
-    if !std::env::var("XDG_CURRENT_DESKTOP")
-        .unwrap_or_default()
-        .to_lowercase()
-        .contains("gnome")
-    {
-        return None;
-    }
-    Some((
-        gio::Settings::new_full(&media, None::<&gio::SettingsBackend>, None),
-        gio::Settings::new_full(&binding, None::<&gio::SettingsBackend>, Some(BINDING)),
-    ))
+    crate::shortcuts::gnome_settings()
 }
+
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -156,10 +145,12 @@ pub fn install() -> Result<()> {
                     .unwrap_or(0o644),
             })
             .collect();
-        let (command, paths) = settings()
+        let (command, original_binding, name, paths) = settings()
             .map(|(media, binding)| {
                 (
                     Some(binding.string("command").to_string()),
+                    Some(binding.string("binding").to_string()),
+                    Some(binding.string("name").to_string()),
                     media
                         .strv("custom-keybindings")
                         .iter()
@@ -173,6 +164,9 @@ pub fn install() -> Result<()> {
             &serde_json::to_vec_pretty(&Backup {
                 files,
                 command,
+                binding: original_binding,
+                name,
+                shortcuts: crate::shortcuts::GnomeSnapshot::read().ok(),
                 paths,
             })?,
             0o600,
@@ -220,28 +214,15 @@ pub fn install() -> Result<()> {
         );
         atomic(path, entry.as_bytes(), 0o644)?;
     }
-    if let Some((media, binding)) = settings() {
-        let mut paths: Vec<String> = media
-            .strv("custom-keybindings")
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        if !paths.iter().any(|p| p == BINDING) {
-            paths.push(BINDING.into());
+    let preferences =
+        crate::preferences::Preferences::load(&crate::preferences::Preferences::path())
+            .unwrap_or_default();
+    match crate::shortcuts::install_gnome(&preferences, &launcher) {
+        Ok(true) => {}
+        Ok(false) => println!("Global shortcuts are handled by the X11 service."),
+        Err(error) => {
+            eprintln!("Shortcut setup: {error}. Open Settings to choose another shortcut.")
         }
-        media.set_strv("custom-keybindings", paths.as_slice())?;
-        binding.set_string("name", "WinV Clipboard")?;
-        binding.set_string(
-            "command",
-            &format!("{} --toggle", shell_quote(&launcher.to_string_lossy())),
-        )?;
-        binding.set_string("binding", "<Super>v")?;
-        gio::Settings::sync();
-    } else {
-        println!(
-            "Set your desktop's Super+V shortcut to: {} --toggle",
-            launcher.display()
-        );
     }
     println!(
         "Installed WinV Clipboard {} (Rust). History preserved. Rollback: {} --rollback",
@@ -261,10 +242,14 @@ fn restore_files() -> Result<Backup> {
             fs::remove_file(&file.path)?;
         }
     }
-    if let Some((media, binding)) = settings() {
+    if let Some(shortcuts) = &backup.shortcuts {
+        shortcuts.restore()?;
+    } else if let Some((media, binding)) = settings() {
         media.set_strv("custom-keybindings", backup.paths.as_slice())?;
         if let Some(command) = &backup.command {
             binding.set_string("command", command)?;
+            binding.set_string("binding", backup.binding.as_deref().unwrap_or("<Super>v"))?;
+            binding.set_string("name", backup.name.as_deref().unwrap_or("WinV Clipboard"))?;
         }
         gio::Settings::sync();
     }

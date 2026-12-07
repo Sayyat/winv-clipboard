@@ -3,6 +3,9 @@ pub mod catalog;
 pub mod history;
 pub mod install;
 pub mod model;
+pub mod preferences;
+pub mod settings_ui;
+pub mod shortcuts;
 pub mod x11;
 
 pub fn data_directory() -> std::path::PathBuf {

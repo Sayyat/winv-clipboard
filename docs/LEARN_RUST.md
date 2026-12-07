@@ -136,5 +136,21 @@ Rust application does not need Python. Run UI checks on a separate Xvfb display
 to avoid changing focus in your working desktop. See [BUILD.md](BUILD.md) for
 window-manager and VS Code integration checks.
 
-Suggested reading order: `model` → `history` → `catalog` → `x11` → `app` →
-`install`. Try changing a small existing test before taking on the whole UI.
+## 7. Settings and resource lifetimes
+
+[`preferences.rs`](../src/preferences.rs) validates tab order, visibility and
+shortcuts before writing a private JSON file with an atomic rename. It does not
+modify clipboard history. [`settings_ui.rs`](../src/settings_ui.rs) edits a
+separate draft; Apply commits it only after shortcut registration succeeds.
+
+[`shortcuts.rs`](../src/shortcuts.rs) integrates with GNOME's settings or uses
+X11 passive grabs. `glib_unix::unix_fd_add_local` reacts to socket input, avoiding
+a background polling timer. The shortcut recorder temporarily owns a keyboard
+grab; its `Drop` implementation releases that resource on completion or cancel.
+
+Exercise: follow a failed shortcut change from the editor through registration.
+Explain why the previous bindings and saved JSON still work after a conflict.
+
+Suggested reading order: `model` → `history` → `catalog` → `x11` → `preferences`
+→ `shortcuts` → `app` → `settings_ui` → `install`. Try changing a small existing
+test before taking on the whole UI.

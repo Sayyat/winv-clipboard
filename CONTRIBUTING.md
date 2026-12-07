@@ -22,7 +22,9 @@ python3 tools/build_code_helper.py --check
 ```
 
 For focus, paste or UI changes, also run the isolated clipboard and
-window-manager tests described in the build guide. Use Xvfb rather than your
+window-manager tests described in the build guide. Settings and shortcut changes
+also need the native settings UI and isolated GNOME configuration checks.
+Use Xvfb rather than your
 working desktop. VS Code has a separate local integration check.
 
 When changing catalogs, keep the inserted Unicode sequences intact and retain

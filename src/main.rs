@@ -9,6 +9,12 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let arguments: Vec<String> = std::env::args().collect();
+    if arguments.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!(
+            "WinV Clipboard\n\n  --toggle       Toggle the panel at the configured default tab\n  --emoji        Toggle Emoji directly\n  --tab NAME     Toggle a visible tab (recent, emoji, kaomoji, symbol, clipboard)\n  --settings     Open Settings\n  --background   Run the clipboard service\n  --status       Print service status as JSON\n  --quit         Stop the service\n  --install      Install for the current user\n  --rollback     Restore the launchers saved before Rust migration\n  --version      Print the version"
+        );
+        return ExitCode::SUCCESS;
+    }
     let result = if arguments.iter().any(|a| a == "--version") {
         println!("WinV Clipboard {} (Rust)", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;

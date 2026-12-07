@@ -15,8 +15,8 @@ cargo build --locked --release
 
 `--install` is per-user and needs no root. It starts the service, installs
 `~/.local/bin/winv-clipboard`, adds autostart and configures GNOME Super+V when
-GNOME's settings schemas are available. Other X11 desktops need their own
-shortcut bound to `~/.local/bin/winv-clipboard --toggle`.
+GNOME's settings schemas are available. Other X11 desktops use passive key grabs
+in the service. Both backends respect the user's saved preferences.
 
 Runtime: GTK4, GLib 2.80+, SQLite, X11 and a color emoji font. Catalogs and the
 small offline VS Code extension are embedded in the binary. Python is not a
@@ -69,7 +69,7 @@ identical bytes. The helper has its own version in `code_helper/package.json`.
 Install Xvfb and Python's GTK3 bindings for the test harness only:
 
 ```sh
-sudo apt install xvfb python3-gi gir1.2-gtk-3.0
+sudo apt install xvfb python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core openbox
 ./tools/cargo-local.sh build
 /usr/bin/python3 tests/run_isolated.py /usr/bin/Xvfb tests/test_rust_runtime.py
 ```
@@ -91,6 +91,21 @@ It samples the stacking order throughout repeated paste, checks for unmap/map
 events, drags the native title handle and verifies the position after reopening.
 The application itself does not require Openbox; this is a test dependency only.
 
+Settings are tested through GTK accessibility actions and real XTest keys/drags:
+
+```sh
+WINV_TEST_WM=/usr/bin/openbox /usr/bin/python3 tests/run_isolated.py /usr/bin/Xvfb tests/test_rust_settings.py
+/usr/bin/python3 tests/run_isolated.py /usr/bin/Xvfb tests/test_gnome_shortcuts.py
+```
+
+The GNOME test uses a private keyfile settings backend, without starting GNOME
+Shell or accessing the user's dconf database. It checks conflict reporting,
+preserved custom bindings, installation updates and migration rollback.
+On a minimal desktop/CI image it also needs the `gsettings-desktop-schemas` and
+`gnome-settings-daemon-common` schema packages.
+The settings UI test covers direct shortcuts, reordering, hidden tabs, default
+selection, recording/cancellation, persistence and reset.
+
 The optional VS Code end-to-end test also needs `python3-websocket` and a local
 VS Code installation. It runs a separate profile on the isolated display:
 
@@ -99,7 +114,7 @@ VS Code installation. It runs a separate profile on the isolated display:
 ```
 
 GitHub Actions runs Rust formatting/lints/unit tests, the adapter checks, and
-both clipboard and window-manager integration on Ubuntu 24.04. The VS Code
+clipboard, window-manager and settings integration on Ubuntu 24.04. The VS Code
 end-to-end test is a local check because the CI runner does not include Code.
 
 ## Migration rollback

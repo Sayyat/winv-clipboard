@@ -123,7 +123,8 @@ impl Choice {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Tab {
     Recent,
     Emoji,
@@ -133,6 +134,9 @@ pub enum Tab {
 }
 
 impl Tab {
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.key() == value)
+    }
     pub const ALL: [Self; 5] = [
         Self::Recent,
         Self::Emoji,

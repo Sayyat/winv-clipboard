@@ -5,8 +5,9 @@
 **English** · [Қазақша](README.kk.md)
 
 A native, offline emoji and clipboard panel for Linux, built with Rust and GTK4.
-Press **Super+V** (the Windows key + V), pick an item, and paste it into the
-application you were using. No account, cloud sync, GIF service or browser engine.
+Press **Super+V** (the Windows key + V) for the panel, or **Super+.** for Emoji,
+pick an item, and paste it into the application you were using.
+No account, cloud sync, GIF service or browser engine.
 Python is not required to run the application.
 
 ## Features
@@ -29,11 +30,34 @@ position is remembered until the service restarts. Clicking another application,
 pressing **Esc**, or pressing **Super+V** again closes it.
 
 **Enter** picks the first search result. **Ctrl+Tab** and **Ctrl+Shift+Tab** switch
-tabs. Clicking an item pastes it into the original target window.
+between visible tabs in your chosen order. Clicking an item pastes it into the
+original target window.
 
 Selections from this panel do not create or reorder clipboard-history entries.
 Recent emoji, kaomoji and symbol choices are stored separately. External copies
 are captured normally, including a value you previously picked from the panel.
+
+## Settings
+
+Click the gear button in the panel or run `winv-clipboard --settings`.
+
+- **Keyboard shortcuts:** record a key combination for the panel and for Emoji.
+  The panel shortcut opens the configured default tab; the Emoji shortcut opens
+  Emoji directly. A shortcut can also be disabled.
+- **Tabs:** drag the handles to reorder tabs, use the arrow buttons, show/hide
+  individual tabs, and choose a visible tab as the default.
+- **Reset defaults:** restore the original choices in the editor, then press
+  **Apply** to save them. Closing the window discards unapplied changes.
+
+Changes take effect without restarting. Preferences are saved in
+`$XDG_CONFIG_HOME/winv-clipboard/settings.json` (normally
+`~/.config/winv-clipboard/settings.json`), separately from clipboard history.
+Updates preserve those preferences. At least one tab must remain visible.
+The Emoji shortcut is inactive while the Emoji tab is hidden.
+
+The app checks desktop shortcuts and X11 key grabs for conflicts. A failed change
+leaves the previous shortcuts and saved preferences intact. GNOME uses its
+native custom shortcuts; other X11 desktops use the service's own bindings.
 
 ## Install
 
@@ -46,8 +70,8 @@ cargo build --locked --release
 ```
 
 Installation is per-user and does not need root. The installer sets up login
-autostart and GNOME's Super+V shortcut. For another X11 desktop, bind the shortcut
-to `~/.local/bin/winv-clipboard --toggle` in your desktop's keyboard settings.
+autostart and the configured global shortcuts. If a key combination is already
+in use, open Settings from the application launcher and choose another one.
 
 Runtime requirements: **GTK 4.8+, GLib 2.80+, SQLite, X11 and a session D-Bus**.
 A color emoji font such as Noto Color Emoji is recommended. See the
@@ -55,6 +79,8 @@ A color emoji font such as Noto Color Emoji is recommended. See the
 
 ```sh
 winv-clipboard --status
+winv-clipboard --settings
+winv-clipboard --emoji
 winv-clipboard --quit
 winv-clipboard --background
 ```
@@ -64,7 +90,7 @@ winv-clipboard --background
 | Environment | Status |
 | --- | --- |
 | GNOME on X11 | Tested, with automatic shortcut setup |
-| Other X11 desktops | Shared backend; configure the shortcut manually; Openbox is used for stacking and drag tests |
+| Other X11 desktops | Automatic X11 shortcuts; tested with Openbox for shortcuts, settings, stacking and drag |
 | Wayland | Not implemented; global capture and automatic paste need a separate backend |
 | macOS | No backend yet; a possible future port |
 | Windows | Outside the project scope |
@@ -115,6 +141,9 @@ python3 tools/build_code_helper.py --check
 | `src/x11.rs` | Focus, stacking, placement and keystrokes |
 | `src/app.rs` | GTK interface and clipboard service |
 | `src/install.rs` | Per-user installation and rollback |
+| `src/preferences.rs` | Validated settings and atomic persistence |
+| `src/shortcuts.rs` | GNOME/X11 bindings, conflict detection and key capture |
+| `src/settings_ui.rs` | Native settings editor with a separate draft |
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and the [build guide](docs/BUILD.md) for the
 full checks. GitHub Actions runs formatting, Clippy, Rust tests, adapter checks,
