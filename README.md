@@ -29,9 +29,12 @@ reopening it. Drag the **WinV Clipboard** title area if it covers your text. Its
 position is remembered until the service restarts. Clicking another application,
 pressing **Esc**, or pressing **Super+V** again closes it.
 
-**Enter** picks the first search result. **Ctrl+Tab** and **Ctrl+Shift+Tab** switch
-between visible tabs in your chosen order. Clicking an item pastes it into the
-original target window.
+**Arrow keys** enter the results immediately and navigate between items, staying
+within the list or grid at its edges. While editing a search, **Left/Right** move
+the text cursor; **Up/Down** enter the results. **Enter** picks the focused item,
+or the first result while searching. **Tab** reaches interface controls.
+**Ctrl+Tab** and **Ctrl+Shift+Tab** switch between visible tabs in your chosen
+order. Clicking an item pastes it into the original target window.
 
 Selections from this panel do not create or reorder clipboard-history entries.
 Recent emoji, kaomoji and symbol choices are stored separately. External copies
@@ -73,7 +76,7 @@ Installation is per-user and does not need root. The installer sets up login
 autostart and the configured global shortcuts. If a key combination is already
 in use, open Settings from the application launcher and choose another one.
 
-Runtime requirements: **GTK 4.8+, GLib 2.80+, SQLite, X11 and a session D-Bus**.
+Runtime requirements: **GTK 4.8+, GLib 2.80+, SQLite, X11 or Wayland (GNOME), and a session D-Bus**.
 A color emoji font such as Noto Color Emoji is recommended. See the
 [build guide](docs/BUILD.md) for dependencies, packages and isolated tests.
 
@@ -89,11 +92,20 @@ winv-clipboard --background
 
 | Environment | Status |
 | --- | --- |
+| GNOME on Wayland (Ubuntu 26.04 / GNOME 50) | Tested: `xdg-desktop-portal` (`RemoteDesktop` v2 + `Clipboard` v1) with companion `winv-clipboard@sayat` Shell extension for always-on-top, zero-blink paste, window-class detection, and position memory |
 | GNOME on X11 | Tested, with automatic shortcut setup |
 | Other X11 desktops | Automatic X11 shortcuts; tested with Openbox for shortcuts, settings, stacking and drag |
-| Wayland | Not implemented; global capture and automatic paste need a separate backend |
+| Other Wayland desktops | Portal clipboard & paste fallback (brief hide/reopen on paste; no per-window class detection) |
 | macOS | No backend yet; a possible future port |
 | Windows | Outside the project scope |
+
+On GNOME Wayland, the first run asks once for **Remote Interaction / Clipboard**
+permission and saves a private `restore_token` in
+`$XDG_CONFIG_HOME/winv-clipboard/wayland-portal.token` (`0600`). Subsequent
+logins reconnect silently. GNOME displays its standard remote-interaction
+indicator in the top bar while the portal session is active; clicking it closes
+the session. After a fresh `--install`, log out and back in once so GNOME Shell
+loads the bundled `winv-clipboard@sayat` helper extension.
 
 A small local [VS Code extension](code_helper/) handles terminal emoji insertion.
 It appends one ASCII space to a single emoji **only in the integrated terminal**,

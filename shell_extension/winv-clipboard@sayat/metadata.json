@@ -1,0 +1,12 @@
+{
+  "uuid": "winv-clipboard@sayat",
+  "name": "WinV Clipboard Helper",
+  "description": "Keeps the WinV Clipboard panel on top without blinking during Wayland paste, detects active window class for terminal/VS Code rules, and restores panel position.",
+  "shell-version": [
+    "48",
+    "49",
+    "50"
+  ],
+  "version": 1,
+  "url": "https://github.com/Sayyat/winv-clipboard"
+}

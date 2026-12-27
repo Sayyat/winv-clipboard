@@ -172,6 +172,72 @@ class RustRuntime(unittest.TestCase):
         self.assertEqual(self.entry.get_text(),'mouse selection works')
         self.assertTrue(self.status()['visible']);self.assertEqual(self.rows(),before)
 
+    def test_07_first_arrow_enters_clipboard_results(self):
+        self.clipboard.set_text('first arrow clipboard result',-1);self.spin(.25)
+        before=self.rows()
+        for key in ('Up','Down','Left','Right'):
+            with self.subTest(key=key):
+                self.entry.set_text('');self.open()
+                self.chord(key);self.chord('Return');self.spin(.6)
+                self.assertEqual(self.entry.get_text(),'first arrow clipboard result')
+                self.assertTrue(self.status()['visible'])
+                self.assertEqual(self.status()['active_tab'],'clipboard')
+                self.chord('Escape');self.spin(.1)
+        self.assertEqual(self.rows(),before)
+
+    def test_08_clipboard_arrows_stay_on_items_and_restore_after_paste(self):
+        for text in ('oldest','middle','newest'):
+            self.clipboard.set_text('arrow navigation '+text,-1);self.spin(.2)
+        before=self.rows();self.open('arrow navigation')
+        for key in ('Down','Down','Left','Right'):self.chord(key)
+        self.chord('Return');self.spin(.6)
+        self.assertEqual(self.entry.get_text(),'arrow navigation middle')
+        # The paste round-trip must restore the selected row, not the toolbar.
+        for key in ('Up','Up','Left'):self.chord(key)
+        self.chord('Return');self.spin(.6)
+        self.assertEqual(self.entry.get_text(),'arrow navigation middlearrow navigation newest')
+        for _ in range(5):self.chord('Down')
+        self.chord('Return');self.spin(.6)
+        self.assertEqual(self.entry.get_text(),'arrow navigation middlearrow navigation newestarrow navigation oldest')
+        self.assertTrue(self.status()['visible']);self.assertEqual(self.rows(),before)
+
+    def test_09_grid_arrows_enter_tiles_and_stay_at_edges(self):
+        before=self.rows()
+        for key in ('Up','Down','Left','Right'):
+            with self.subTest(key=key):
+                self.entry.set_text('');self.open();self.cli('--emoji');self.spin(.2)
+                self.chord(key);self.chord('Return');self.spin(.6)
+                self.assertEqual(self.entry.get_text(),'😀')
+                self.assertEqual(self.status()['active_tab'],'emoji')
+                self.chord('Escape');self.spin(.1)
+        self.entry.set_text('');self.open();self.cli('--emoji');self.spin(.2)
+        for key in ('Down','Up','Left','Right'):self.chord(key)
+        self.chord('Return');self.spin(.6)
+        self.assertEqual(self.entry.get_text(),'😃')
+        self.chord('Left');self.chord('Down');self.chord('Return');self.spin(.6)
+        lower_row=self.entry.get_text()[1:]
+        self.assertTrue(lower_row);self.assertNotEqual(lower_row,'😀')
+        self.chord('Up');self.chord('Return');self.spin(.6)
+        self.assertEqual(self.entry.get_text(),'😃'+lower_row+'😀')
+        self.assertTrue(self.status()['visible']);self.assertEqual(self.rows(),before)
+
+    def test_10_arrows_from_toolbar_empty_results_and_search_editing(self):
+        self.clipboard.set_text('arrow query',-1);self.spin(.25)
+        self.open('arow query')
+        self.chord('Home');self.chord('Right');self.chord('Right');self.type('r')
+        self.chord('Down');self.chord('Return');self.spin(.6)
+        self.assertEqual(self.entry.get_text(),'arrow query')
+        self.chord('Escape');self.spin(.1);self.entry.set_text('');self.open()
+        # Shift+Tab reaches a toolbar button; plain arrows should enter results.
+        self.chord('Shift_L','Tab');self.chord('Right');self.chord('Return');self.spin(.6)
+        self.assertEqual(self.entry.get_text(),'arrow query')
+        self.assertEqual(self.status()['active_tab'],'clipboard')
+        self.chord('Escape');self.spin(.1);self.entry.set_text('')
+        self.open('no matching arrow results anywhere')
+        for key in ('Up','Down','Left','Right'):self.chord(key)
+        self.chord('Return');self.spin(.2)
+        self.assertTrue(self.status()['visible']);self.assertEqual(self.entry.get_text(),'')
+
     def test_99_install_and_rollback_preserve_python_history(self):
         import shutil
         directory=self.db_path.parent

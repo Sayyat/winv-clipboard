@@ -1,21 +1,48 @@
 //! GTK owns one main thread. Rc shares state on that thread; Weak callbacks
 //! prevent widgets/timers from keeping the application alive after shutdown.
-use crate::{catalog::Catalog, history::History, model::*, x11::Backend};
+use crate::{catalog::Catalog, history::History, model::*, shell_bridge, wayland, x11::Backend};
 use crate::{preferences::Preferences, settings_ui::SettingsUi, shortcuts::Shortcuts};
 use anyhow::{Context, Result, bail};
 use gtk::{gdk, glib, prelude::*};
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    rc::Rc,
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
+
+enum DisplayBackend {
+    X11(Box<Backend>),
+    Wayland(Rc<wayland::Portal>),
+}
+
+impl DisplayBackend {
+    fn as_x11(&self) -> Option<&Backend> {
+        match self {
+            Self::X11(backend) => Some(backend),
+            Self::Wayland(_) => None,
+        }
+    }
+    fn as_wayland(&self) -> Option<&Rc<wayland::Portal>> {
+        match self {
+            Self::X11(_) => None,
+            Self::Wayland(portal) => Some(portal),
+        }
+    }
+    fn name(&self) -> &'static str {
+        match self {
+            Self::X11(_) => "x11",
+            Self::Wayland(_) => "wayland",
+        }
+    }
+}
 
 pub struct State {
     application: gtk::Application,
     _hold: gio::ApplicationHoldGuard,
     history: RefCell<History>,
     catalog: Catalog,
-    backend: Backend,
+    backend: DisplayBackend,
+    shell: Option<shell_bridge::ShellBridge>,
     clipboard: gdk::Clipboard,
     ui: OnceCell<Ui>,
     tab: Cell<Tab>,
@@ -24,6 +51,7 @@ pub struct State {
     generation: Cell<u64>,
     target: Cell<u32>,
     target_class: RefCell<String>,
+    panel_shell_id: Cell<u32>,
     pasting: Cell<bool>,
     transaction: RefCell<Option<Transaction>>,
     timer: RefCell<Option<glib::SourceId>>,
@@ -61,11 +89,29 @@ struct Transaction {
 impl State {
     pub fn new(application: &gtk::Application) -> Result<Rc<Self>> {
         let display = gdk::Display::default().context("No graphical display")?;
-        if !display.is::<gdk_x11::X11Display>() {
-            bail!(
-                "Automatic paste currently requires an X11 session; Wayland is not implemented yet."
-            );
-        }
+        let state_slot: Rc<RefCell<Weak<State>>> = Rc::new(RefCell::new(Weak::new()));
+        let backend = if display.is::<gdk_x11::X11Display>() {
+            DisplayBackend::X11(Box::new(Backend::connect()?))
+        } else {
+            let slot_clip = state_slot.clone();
+            let slot_status = state_slot.clone();
+            let portal = wayland::Portal::new(
+                move |item, initial| {
+                    if let Some(state) = slot_clip.borrow().upgrade() {
+                        state.record_captured_item(item, initial);
+                    }
+                },
+                move |warning| {
+                    if let Some(state) = slot_status.borrow().upgrade() {
+                        *state.settings_warning.borrow_mut() = warning.clone();
+                        if let Some(message) = warning {
+                            state.error(&message);
+                        }
+                    }
+                },
+            )?;
+            DisplayBackend::Wayland(portal)
+        };
         let directory = crate::data_directory();
         let (preferences, warning) = match Preferences::load(&Preferences::path()) {
             Ok(p) => (p, None),
@@ -77,12 +123,16 @@ impl State {
             ),
         };
         let shortcuts = Shortcuts::new()?;
+        let shell = backend
+            .as_wayland()
+            .and_then(|_| shell_bridge::ShellBridge::connect());
         let state = Rc::new(Self {
             application: application.clone(),
             _hold: application.hold(),
             history: RefCell::new(History::open(&directory)?),
             catalog: Catalog::default(),
-            backend: Backend::connect()?,
+            backend,
+            shell,
             clipboard: display.clipboard(),
             ui: OnceCell::new(),
             tab: Cell::new(Tab::Clipboard),
@@ -91,6 +141,7 @@ impl State {
             generation: Cell::new(0),
             target: Cell::new(0),
             target_class: RefCell::new(String::new()),
+            panel_shell_id: Cell::new(0),
             pasting: Cell::new(false),
             transaction: RefCell::new(None),
             timer: RefCell::new(None),
@@ -100,6 +151,7 @@ impl State {
             settings_window: OnceCell::new(),
             settings_warning: RefCell::new(warning),
         });
+        *state_slot.borrow_mut() = Rc::downgrade(&state);
         if let Err(error) = state.shortcuts.apply(&state.preferences.borrow()) {
             *state.settings_warning.borrow_mut() = Some(error.to_string());
             eprintln!("WinV shortcuts: {error}");
@@ -115,11 +167,37 @@ impl State {
         let weak = Rc::downgrade(&state);
         state.clipboard.connect_changed(move |_| {
             if let Some(s) = weak.upgrade() {
+                if s.backend.as_wayland().is_some_and(|p| p.state().clipboard) {
+                    return;
+                }
                 s.capture(false);
             }
         });
         state.capture(true);
         Ok(state)
+    }
+
+    fn record_captured_item(&self, item: Item, initial: bool) {
+        if initial
+            && self
+                .history
+                .borrow()
+                .last_published()
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(&item.id)
+        {
+            return;
+        }
+        match self.history.borrow_mut().record_copy(&item) {
+            Ok(()) => {
+                if self.tab.get() == Tab::Clipboard {
+                    self.render();
+                }
+            }
+            Err(error) => self.error(&error.to_string()),
+        }
     }
 
     fn capture(self: &Rc<Self>, initial: bool) {
@@ -165,39 +243,30 @@ impl State {
                 return;
             }
             if let Some(item) = item {
-                if initial
-                    && state
-                        .history
-                        .borrow()
-                        .last_published()
-                        .ok()
-                        .flatten()
-                        .as_deref()
-                        == Some(&item.id)
-                {
-                    return;
-                }
-                let result = state.history.borrow_mut().record_copy(&item);
-                match result {
-                    Ok(()) => {
-                        if state.tab.get() == Tab::Clipboard {
-                            state.render();
-                        }
-                    }
-                    Err(error) => state.error(&error.to_string()),
-                }
+                state.record_captured_item(item, initial);
             }
         });
     }
 
     pub fn status(&self) -> serde_json::Value {
-        serde_json::json!({"running":true,"version":env!("CARGO_PKG_VERSION"),"engine":"rust",
-            "items":self.history.borrow().count().unwrap_or(0),"display":"x11", "tabs":self.preferences.borrow().visible().iter().map(|tab|tab.key()).collect::<Vec<_>>(),
+        let mut status = serde_json::json!({"running":true,"version":env!("CARGO_PKG_VERSION"),"engine":"rust",
+            "items":self.history.borrow().count().unwrap_or(0),"display":self.backend.name(), "tabs":self.preferences.borrow().visible().iter().map(|tab|tab.key()).collect::<Vec<_>>(),
             "catalog_loaded":self.catalog.loaded(),"code_helper_ready":crate::data_directory().join("code-helper-ready").is_file(),
             "visible":self.ui.get().is_some_and(|ui| ui.window.is_visible()),"active_tab":self.tab.get().key(),
             "pasting":self.pasting.get(),"preferences":*self.preferences.borrow(),
             "settings_visible":self.settings_window.get().is_some_and(|ui|ui.window.is_visible()),
-            "shortcut_backend":self.shortcuts.backend(),"settings_warning":*self.settings_warning.borrow()})
+            "shortcut_backend":self.shortcuts.backend(),"settings_warning":*self.settings_warning.borrow()});
+        if let Some(portal) = self.backend.as_wayland() {
+            let p = portal.state();
+            status["wayland_portal"] = serde_json::json!({
+                "ready": p.ready,
+                "keyboard": p.keyboard,
+                "clipboard": p.clipboard,
+            });
+            status["shell_bridge"] =
+                serde_json::json!(self.shell.as_ref().is_some_and(|s| s.is_available()));
+        }
+        status
     }
 
     pub fn toggle(self: &Rc<Self>) {
@@ -230,26 +299,60 @@ impl State {
             self.hide(true);
             return Ok(());
         }
-        self.target.set(self.backend.active().unwrap_or(0));
-        *self.target_class.borrow_mut() = self.backend.class(self.target.get()).unwrap_or_default();
+        if let Some(x11) = self.backend.as_x11() {
+            self.target.set(x11.active().unwrap_or(0));
+            *self.target_class.borrow_mut() = x11.class(self.target.get()).unwrap_or_default();
+        } else if let Some((id, class)) = self.shell.as_ref().and_then(|s| s.active_window()) {
+            self.target.set(id);
+            *self.target_class.borrow_mut() = class;
+        } else {
+            self.target.set(0);
+            self.target_class.borrow_mut().clear();
+        }
         self.ensure_ui();
         let ui = self.ui.get().unwrap();
         self.set_tab(tab);
         ui.search.set_text("");
         ui.window.present();
-        if let Some(xid) = self.panel_xid() {
-            let _ = self.backend.popup_hints(xid);
-            let _ = self.backend.position_popup(
+        if let (Some(x11), Some(xid)) = (self.backend.as_x11(), self.panel_xid()) {
+            let _ = x11.popup_hints(xid);
+            let _ = x11.position_popup(
                 xid,
                 ui.window.width().max(480),
                 ui.window.height().max(600),
                 ui.window.scale_factor(),
                 self.panel_position.get(),
             );
-            let _ = self.backend.activate(xid);
+            let _ = x11.activate(xid);
+        } else if self.shell.is_some() {
+            self.setup_shell_panel(0);
         }
         ui.search.grab_focus();
         Ok(())
+    }
+    fn setup_shell_panel(self: &Rc<Self>, attempt: u8) {
+        let Some(shell) = self.shell.as_ref() else {
+            return;
+        };
+        let app_id = self
+            .application
+            .application_id()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "org.sayat.WinVClipboard".into());
+        if let Some(id) = shell.setup_panel(&app_id, "WinV Clipboard", self.panel_position.get()) {
+            self.panel_shell_id.set(id);
+            return;
+        }
+        if attempt < 6 {
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(Duration::from_millis(35), move || {
+                if let Some(state) = weak.upgrade()
+                    && state.ui.get().is_some_and(|ui| ui.window.is_visible())
+                {
+                    state.setup_shell_panel(attempt + 1);
+                }
+            });
+        }
     }
     pub fn show_settings(self: &Rc<Self>) {
         if !self.ui.get().is_some_and(|ui| ui.window.is_visible())
@@ -258,9 +361,16 @@ impl State {
                 .get()
                 .is_some_and(|ui| ui.window.is_visible())
         {
-            self.target.set(self.backend.active().unwrap_or(0));
-            *self.target_class.borrow_mut() =
-                self.backend.class(self.target.get()).unwrap_or_default();
+            if let Some(x11) = self.backend.as_x11() {
+                self.target.set(x11.active().unwrap_or(0));
+                *self.target_class.borrow_mut() = x11.class(self.target.get()).unwrap_or_default();
+            } else if let Some((id, class)) = self.shell.as_ref().and_then(|s| s.active_window()) {
+                self.target.set(id);
+                *self.target_class.borrow_mut() = class;
+            } else {
+                self.target.set(0);
+                self.target_class.borrow_mut().clear();
+            }
         }
         self.hide(false);
         let editor = self.settings_window.get_or_init(|| {
@@ -337,12 +447,20 @@ impl State {
             ui.window.set_visible(false);
         }
         if restore && self.target.get() != 0 {
-            let _ = self.backend.activate(self.target.get());
+            if let Some(x11) = self.backend.as_x11() {
+                let _ = x11.activate(self.target.get());
+            } else if let Some(shell) = self.shell.as_ref() {
+                let _ = shell.activate_window(self.target.get());
+            }
         }
     }
     fn remember_position(&self) {
-        if let Some(xid) = self.panel_xid()
-            && let Ok(position) = self.backend.window_position(xid)
+        if let (Some(x11), Some(xid)) = (self.backend.as_x11(), self.panel_xid())
+            && let Ok(position) = x11.window_position(xid)
+        {
+            self.panel_position.set(Some(position));
+        } else if let Some(shell) = self.shell.as_ref()
+            && let Some(position) = shell.panel_position(self.panel_shell_id.get())
         {
             self.panel_position.set(Some(position));
         }
@@ -548,9 +666,10 @@ impl State {
                     && s.ui
                         .get()
                         .is_some_and(|ui| !ui.window.is_active() && ui.window.is_visible())
-                    // FocusIn can reach GTK after our X11 round-trip. An old
+                    // FocusIn can reach GTK after our X11/Shell round-trip. An old
                     // FocusOut notification must not hide the returned panel.
-                    && !s.panel_xid().is_some_and(|xid| s.backend.focus_is_within(xid).unwrap_or(false))
+                    && !s.backend.as_x11().zip(s.panel_xid()).is_some_and(|(x11, xid)| x11.focus_is_within(xid).unwrap_or(false))
+                    && !s.shell.as_ref().is_some_and(|shell| shell.focus_is_within(s.panel_shell_id.get()))
                 {
                     s.hide(false);
                 }
@@ -583,22 +702,70 @@ impl State {
                 ));
                 return glib::Propagation::Stop;
             }
-            if key == gdk::Key::Down
-                && let Some(ui) = s.ui.get()
-                && ui.search.has_focus()
+            if !modifiers.intersects(
+                gdk::ModifierType::SHIFT_MASK
+                    | gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK
+                    | gdk::ModifierType::META_MASK
+                    | gdk::ModifierType::HYPER_MASK,
+            ) && s.navigate_results(key)
             {
-                if s.tab.get() == Tab::Clipboard {
-                    if let Some(row) = ui.rows.row_at_index(0) {
-                        row.grab_focus();
-                    }
-                } else if let Some(child) = ui.grid.child_at_index(0) {
-                    child.grab_focus();
-                }
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         });
         window.add_controller(keys);
+    }
+    fn navigate_results(&self, key: gdk::Key) -> bool {
+        let direction = match key {
+            gdk::Key::Up => gtk::DirectionType::Up,
+            gdk::Key::Down => gtk::DirectionType::Down,
+            gdk::Key::Left => gtk::DirectionType::Left,
+            gdk::Key::Right => gtk::DirectionType::Right,
+            _ => return false,
+        };
+        let Some(ui) = self.ui.get() else {
+            return false;
+        };
+        let focus = gtk::prelude::GtkWindowExt::focus(&ui.window);
+        // SearchEntry delegates focus to an internal GtkText, so checking
+        // SearchEntry::has_focus misses ordinary keyboard input.
+        if matches!(key, gdk::Key::Left | gdk::Key::Right)
+            && !ui.search.text().is_empty()
+            && focus
+                .as_ref()
+                .is_some_and(|widget| widget.is_ancestor(&ui.search))
+        {
+            return false;
+        }
+        if self.tab.get() == Tab::Clipboard {
+            let current = focus
+                .as_ref()
+                .and_then(|widget| widget.ancestor(gtk::ListBoxRow::static_type()))
+                .and_then(|widget| widget.downcast::<gtk::ListBoxRow>().ok())
+                .filter(|row| row.is_ancestor(&ui.rows));
+            let index = current.as_ref().map_or(0, |row| match key {
+                gdk::Key::Up => row.index().saturating_sub(1).max(0),
+                gdk::Key::Down => row.index() + 1,
+                _ => row.index(),
+            });
+            if let Some(row) = ui.rows.row_at_index(index).or(current) {
+                ui.rows.select_row(Some(&row));
+                row.grab_focus();
+            }
+        } else if focus
+            .as_ref()
+            .is_some_and(|widget| widget.is_ancestor(&ui.grid))
+        {
+            // Let GTK use the actual tile geometry, but never fall back to
+            // window navigation when an arrow reaches the edge of the grid.
+            ui.grid.child_focus(direction);
+        } else if let Some(child) = ui.grid.child_at_index(0) {
+            ui.grid.select_child(&child);
+            child.grab_focus();
+        }
+        true
     }
     fn set_tab(&self, tab: Tab) {
         self.tab.set(tab);
@@ -766,6 +933,10 @@ impl State {
         }
     }
     fn begin_paste(self: &Rc<Self>, item: Item, emoji: bool) -> Result<()> {
+        if let Some(portal) = self.backend.as_wayland() {
+            return self.begin_wayland_paste(portal.clone(), item, emoji);
+        }
+        let x11 = self.backend.as_x11().context("X11 backend unavailable")?;
         let panel = self.panel_xid().context("Panel has no X11 surface")?;
         let target = self.target.get();
         if target <= 1 || target == panel {
@@ -803,7 +974,7 @@ impl State {
                 .get()
                 .and_then(|ui| gtk::prelude::GtkWindowExt::focus(&ui.window)),
         });
-        self.backend.activate(target)?;
+        x11.activate(target)?;
         let weak = Rc::downgrade(self);
         let timer = glib::timeout_add_local(Duration::from_millis(25), move || {
             let Some(s) = weak.upgrade() else {
@@ -826,13 +997,198 @@ impl State {
         *self.timer.borrow_mut() = Some(timer);
         Ok(())
     }
+    fn begin_wayland_paste(
+        self: &Rc<Self>,
+        portal: Rc<wayland::Portal>,
+        item: Item,
+        emoji: bool,
+    ) -> Result<()> {
+        let (item, shortcut) = paste_plan(
+            &item,
+            emoji,
+            &self.target_class.borrow(),
+            crate::data_directory().join("code-helper-ready").is_file(),
+        )?;
+        self.generation.set(self.generation.get().wrapping_add(1));
+        let published_via_portal = portal.set_selection(&item).unwrap_or_else(|error| {
+            eprintln!("WinV Wayland SetSelection failed: {error}");
+            false
+        });
+        if !published_via_portal {
+            if let Some(text) = item.as_text() {
+                self.clipboard.set_text(text);
+            } else {
+                self.clipboard
+                    .set_texture(&gdk::Texture::from_bytes(&glib::Bytes::from(&item.data))?);
+            }
+            self.clipboard.display().sync();
+            self.clipboard
+                .store_async(glib::Priority::DEFAULT, None::<&gio::Cancellable>, |_| {});
+        }
+        self.history.borrow().mark_published(&item.id)?;
+        let pstate = portal.state();
+        if !pstate.ready || !pstate.keyboard {
+            if let Some(ui) = self.ui.get() {
+                ui.window.set_visible(false);
+            }
+            return Ok(());
+        }
+        let previous_focus = self
+            .ui
+            .get()
+            .and_then(|ui| gtk::prelude::GtkWindowExt::focus(&ui.window));
+        // Preferred path: when the companion GNOME Shell extension is active,
+        // keep the panel visibly pinned above the target with zero blink.
+        if let Some(shell) = self.shell.as_ref()
+            && shell.is_available()
+        {
+            let app_id = self
+                .application
+                .application_id()
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "org.sayat.WinVClipboard".into());
+            let mut panel_id = self.panel_shell_id.get();
+            if panel_id == 0
+                && let Some(id) =
+                    shell.setup_panel(&app_id, "WinV Clipboard", self.panel_position.get())
+            {
+                panel_id = id;
+                self.panel_shell_id.set(id);
+            }
+            let target = self.target.get();
+            if panel_id != 0 && target != 0 && target != panel_id {
+                self.pasting.set(true);
+                shell.activate_window(target);
+                let weak = Rc::downgrade(self);
+                let mut phase = 0u8;
+                let mut next_at = Instant::now() + Duration::from_millis(120);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let timer = glib::timeout_add_local(Duration::from_millis(25), move || {
+                    let Some(s) = weak.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    let Some(shell) = s.shell.as_ref() else {
+                        s.timer.borrow_mut().take();
+                        s.pasting.set(false);
+                        return glib::ControlFlow::Break;
+                    };
+                    let active = shell.active_window().map(|(id, _)| id).unwrap_or(0);
+                    if active != 0 && active != target && active != panel_id {
+                        s.remember_position();
+                        if let Some(ui) = s.ui.get() {
+                            ui.window.set_visible(false);
+                        }
+                        s.timer.borrow_mut().take();
+                        s.pasting.set(false);
+                        return glib::ControlFlow::Break;
+                    }
+                    let now = Instant::now();
+                    if now > deadline {
+                        s.timer.borrow_mut().take();
+                        s.pasting.set(false);
+                        s.error("Timed out while transferring window focus");
+                        return glib::ControlFlow::Break;
+                    }
+                    if now >= next_at {
+                        match phase {
+                            0 if active == target => {
+                                if let Err(error) = portal.paste(shortcut) {
+                                    s.timer.borrow_mut().take();
+                                    s.pasting.set(false);
+                                    s.error(&error.to_string());
+                                    return glib::ControlFlow::Break;
+                                }
+                                phase = 1;
+                                next_at = now + Duration::from_millis(140);
+                            }
+                            1 => {
+                                shell.activate_window(panel_id);
+                                phase = 2;
+                                next_at = now + Duration::from_millis(40);
+                            }
+                            2 if shell.focus_is_within(panel_id) => {
+                                if let Some(widget) = &previous_focus {
+                                    widget.grab_focus();
+                                }
+                                s.timer.borrow_mut().take();
+                                s.pasting.set(false);
+                                return glib::ControlFlow::Break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    glib::ControlFlow::Continue
+                });
+                *self.timer.borrow_mut() = Some(timer);
+                return Ok(());
+            }
+        }
+        // Fallback when the companion extension is not yet loaded: briefly hide
+        // the panel so Mutter focuses the target window, paste, then reopen.
+        self.pasting.set(true);
+        if let Some(ui) = self.ui.get() {
+            ui.window.set_visible(false);
+        }
+        let weak = Rc::downgrade(self);
+        let mut phase = 0u8;
+        let mut next_at = Instant::now() + Duration::from_millis(160);
+        let mut deadline = Instant::now() + Duration::from_secs(2);
+        let timer = glib::timeout_add_local(Duration::from_millis(25), move || {
+            let Some(s) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let now = Instant::now();
+            match phase {
+                0 if now >= next_at => {
+                    if let Err(error) = portal.paste(shortcut) {
+                        s.timer.borrow_mut().take();
+                        s.pasting.set(false);
+                        s.error(&error.to_string());
+                        return glib::ControlFlow::Break;
+                    }
+                    phase = 1;
+                    // Give the target app time to consume Ctrl+V before reopening.
+                    next_at = now + Duration::from_millis(140);
+                }
+                1 if now >= next_at => {
+                    if let Some(ui) = s.ui.get() {
+                        ui.window.set_visible(true);
+                        ui.window.present();
+                        if let Some(widget) = &previous_focus {
+                            widget.grab_focus();
+                        }
+                    }
+                    phase = 2;
+                    deadline = now + Duration::from_millis(600);
+                }
+                2 => {
+                    let active = s.ui.get().is_some_and(|ui| ui.window.is_active());
+                    if active || now >= deadline {
+                        s.timer.borrow_mut().take();
+                        s.pasting.set(false);
+                        if active && let Some(widget) = &previous_focus {
+                            widget.grab_focus();
+                        }
+                        return glib::ControlFlow::Break;
+                    }
+                }
+                _ => {}
+            }
+            glib::ControlFlow::Continue
+        });
+        *self.timer.borrow_mut() = Some(timer);
+        Ok(())
+    }
     fn tick(&self) -> Result<bool> {
+        let Some(x11) = self.backend.as_x11() else {
+            return Ok(false);
+        };
         // Take the transaction out before calls that can dispatch GTK signals.
         let Some(mut tx) = self.transaction.borrow_mut().take() else {
             return Ok(false);
         };
         let now = Instant::now();
-        let active = self.backend.active()?;
+        let active = x11.active()?;
         if active != 0 && active != tx.target && active != tx.panel {
             self.remember_position();
             if let Some(ui) = self.ui.get() {
@@ -846,19 +1202,19 @@ impl State {
         if now >= tx.ready {
             match tx.phase {
                 0 if active == tx.target
-                    && self.backend.focus_is_within(tx.target)?
-                    && !self.backend.modifiers_held()? =>
+                    && x11.focus_is_within(tx.target)?
+                    && !x11.modifiers_held()? =>
                 {
-                    self.backend.paste(tx.shortcut)?;
+                    x11.paste(tx.shortcut)?;
                     tx.phase = 1;
                     tx.ready = now + Duration::from_millis(140);
                 }
                 1 => {
-                    self.backend.activate(tx.panel)?;
+                    x11.activate(tx.panel)?;
                     tx.phase = 2;
                     tx.ready = now + Duration::from_millis(40);
                 }
-                2 if active == tx.panel && self.backend.focus_is_within(tx.panel)? => {
+                2 if active == tx.panel && x11.focus_is_within(tx.panel)? => {
                     if let Some(widget) = tx.focus {
                         widget.grab_focus();
                     }
@@ -936,9 +1292,17 @@ pub fn run(arguments: &[String]) -> glib::ExitCode {
         }
         glib::ExitCode::SUCCESS
     });
+    let shared = state.clone();
     app.connect_activate(move |_| {
-        if let Some(s) = state.get() {
+        if let Some(s) = shared.get() {
             s.toggle();
+        }
+    });
+    app.connect_shutdown(move |_| {
+        if let Some(s) = state.get()
+            && let Some(portal) = s.backend.as_wayland()
+        {
+            portal.close();
         }
     });
     app.run_with_args(arguments)

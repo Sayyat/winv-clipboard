@@ -5,7 +5,9 @@ pub mod install;
 pub mod model;
 pub mod preferences;
 pub mod settings_ui;
+pub mod shell_bridge;
 pub mod shortcuts;
+pub mod wayland;
 pub mod x11;
 
 pub fn data_directory() -> std::path::PathBuf {

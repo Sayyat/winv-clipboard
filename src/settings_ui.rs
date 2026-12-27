@@ -502,6 +502,31 @@ impl SettingsUi {
                 }
             }
         });
+        let is_x11 = gdk::Display::default().is_some_and(|d| d.is::<gdk_x11::X11Display>());
+        if !is_x11 {
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let on_key = on_key.clone();
+            keys.connect_key_pressed(move |_, key, _, modifiers| {
+                let mut mask = 0u16;
+                if modifiers.contains(gdk::ModifierType::SHIFT_MASK) {
+                    mask |= crate::preferences::SHIFT;
+                }
+                if modifiers.contains(gdk::ModifierType::CONTROL_MASK) {
+                    mask |= crate::preferences::CONTROL;
+                }
+                if modifiers.contains(gdk::ModifierType::ALT_MASK) {
+                    mask |= crate::preferences::ALT;
+                }
+                if modifiers.contains(gdk::ModifierType::SUPER_MASK) {
+                    mask |= crate::preferences::SUPER;
+                }
+                on_key(key, mask);
+                glib::Propagation::Stop
+            });
+            window.add_controller(keys);
+            return;
+        }
         // Mapping and focus are asynchronous in GTK and the window manager.
         // Wait for them before grabbing; NotViewable is not a key conflict.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);

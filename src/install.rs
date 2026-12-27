@@ -218,7 +218,11 @@ pub fn install() -> Result<()> {
         crate::preferences::Preferences::load(&crate::preferences::Preferences::path())
             .unwrap_or_default();
     match crate::shortcuts::install_gnome(&preferences, &launcher) {
-        Ok(true) => {}
+        Ok(true) => {
+            if let Err(error) = install_shell_extension() {
+                eprintln!("GNOME Shell helper extension setup skipped: {error}");
+            }
+        }
         Ok(false) => println!("Global shortcuts are handled by the X11 service."),
         Err(error) => {
             eprintln!("Shortcut setup: {error}. Open Settings to choose another shortcut.")
@@ -229,6 +233,48 @@ pub fn install() -> Result<()> {
         env!("CARGO_PKG_VERSION"),
         binary.display()
     );
+    Ok(())
+}
+fn install_shell_extension() -> Result<()> {
+    let dir = crate::data_directory()
+        .parent()
+        .context("No data parent directory")?
+        .join("gnome-shell/extensions/winv-clipboard@sayat");
+    atomic(
+        &dir.join("metadata.json"),
+        include_bytes!("../shell_extension/winv-clipboard@sayat/metadata.json"),
+        0o644,
+    )?;
+    atomic(
+        &dir.join("extension.js"),
+        include_bytes!("../shell_extension/winv-clipboard@sayat/extension.js"),
+        0o644,
+    )?;
+    // Enable via gnome-extensions and persist in org.gnome.shell enabled-extensions
+    // so GNOME Shell loads the extension automatically on the next login.
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        let _ = Command::new("gnome-extensions")
+            .args(["enable", "winv-clipboard@sayat"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if let Some(source) = gio::SettingsSchemaSource::default()
+            && source.lookup("org.gnome.shell", true).is_some()
+        {
+            let shell = gio::Settings::new("org.gnome.shell");
+            let mut enabled: Vec<String> = shell
+                .strv("enabled-extensions")
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            if !enabled.iter().any(|uuid| uuid == "winv-clipboard@sayat") {
+                enabled.push("winv-clipboard@sayat".into());
+                let refs: Vec<&str> = enabled.iter().map(String::as_str).collect();
+                let _ = shell.set_strv("enabled-extensions", refs);
+                gio::Settings::sync();
+            }
+        }
+    }
     Ok(())
 }
 fn restore_files() -> Result<Backup> {

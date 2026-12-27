@@ -84,6 +84,10 @@ class WindowManager(RustRuntime):
 if __name__=='__main__':
     suite=unittest.TestSuite(WindowManager(name) for name in (
         'test_panel_stays_above_target_without_unmapping',
-        'test_native_title_drag_and_reopen_remember_position'))
+        'test_native_title_drag_and_reopen_remember_position',
+        'test_07_first_arrow_enters_clipboard_results',
+        'test_08_clipboard_arrows_stay_on_items_and_restore_after_paste',
+        'test_09_grid_arrows_enter_tiles_and_stay_at_edges',
+        'test_10_arrows_from_toolbar_empty_results_and_search_editing'))
     result=unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(not result.wasSuccessful())

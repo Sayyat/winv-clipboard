@@ -1,9 +1,10 @@
 # Build and run
 
 Rust 1.92+ (edition 2024), Cargo, pkg-config, a C linker, GTK 4.8+, GLib 2.80+,
-SQLite 3 and X11 development libraries are required. This release was built on
-Ubuntu 24.04 amd64, GTK 4.14.5, GLib 2.80 and Rust 1.100.1. X11 and a session
-D-Bus are required at runtime. Wayland paste is not implemented.
+SQLite 3 and X11 development libraries are required. This project has been built
+and tested on Ubuntu 24.04 (GNOME/X11) and Ubuntu 26.04 (GNOME Shell 50/Wayland).
+A session D-Bus and either X11 or Wayland (with `xdg-desktop-portal`
+`RemoteDesktop` v2 and `Clipboard` v1) are required at runtime.
 
 On Debian/Ubuntu, an administrator can install the build dependencies:
 
@@ -14,14 +15,19 @@ cargo build --locked --release
 ```
 
 `--install` is per-user and needs no root. It starts the service, installs
-`~/.local/bin/winv-clipboard`, adds autostart and configures GNOME Super+V when
-GNOME's settings schemas are available. Other X11 desktops use passive key grabs
-in the service. Both backends respect the user's saved preferences.
+`~/.local/bin/winv-clipboard`, adds autostart, configures GNOME Super+V when
+GNOME's settings schemas are available, and installs the bundled
+`winv-clipboard@sayat` helper extension under
+`~/.local/share/gnome-shell/extensions/`. On a fresh GNOME Wayland install, log
+out and back in once so GNOME Shell loads the extension. Other X11 desktops use
+passive key grabs in the service. Both backends respect the user's saved
+preferences.
 
-Runtime: GTK4, GLib 2.80+, SQLite, X11 and a color emoji font. Catalogs and the
-small offline VS Code extension are embedded in the binary. Python is not a
-runtime dependency. Binary builds target their build machine's libc baseline;
-this Ubuntu build is not a universal binary for older distributions.
+Runtime: GTK4, GLib 2.80+, SQLite, X11 or Wayland, and a color emoji font.
+Catalogs, the offline VS Code extension, and the GNOME Shell helper extension
+are embedded in the binary. Python is not a runtime dependency. Binary builds
+target their build machine's libc baseline; this Ubuntu build is not a universal
+binary for older distributions.
 
 ## Optional per-user development sysroot
 
