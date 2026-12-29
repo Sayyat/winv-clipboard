@@ -190,7 +190,8 @@ impl State {
         {
             return;
         }
-        match self.history.borrow_mut().record_copy(&item) {
+        let result = self.history.borrow_mut().record_copy(&item);
+        match result {
             Ok(()) => {
                 if self.tab.get() == Tab::Clipboard {
                     self.render();

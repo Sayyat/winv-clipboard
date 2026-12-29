@@ -11,6 +11,7 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     rc::Rc,
+    time::Duration,
 };
 
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
@@ -109,21 +110,211 @@ fn remove_restore_token(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
-fn read_bounded(mut reader: impl Read, limit: usize) -> Option<Vec<u8>> {
-    let mut data = Vec::new();
-    reader
-        .by_ref()
-        .take((limit + 1) as u64)
-        .read_to_end(&mut data)
-        .ok()?;
-    if data.is_empty() || data.len() > limit {
-        return None;
-    }
-    Some(data)
+const PIPE_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+// Stay within POSIX PIPE_BUF so a single write after POLLOUT will not block even on blocking pipes.
+const WRITE_CHUNK_BYTES: usize = 4096;
+
+enum ReadStep {
+    Continue,
+    Done(Result<Vec<u8>>),
 }
 
-fn write_all_bytes(mut writer: impl Write, data: &[u8]) -> bool {
-    writer.write_all(data).is_ok() && writer.flush().is_ok()
+enum WriteStep {
+    Continue,
+    Done(Result<()>),
+}
+
+fn read_chunk_bounded(
+    reader: &mut impl Read,
+    data: &mut Vec<u8>,
+    limit: usize,
+    condition_err: bool,
+) -> ReadStep {
+    let remaining = (limit + 1).saturating_sub(data.len());
+    let mut buf = [0u8; READ_CHUNK_BYTES];
+    let to_read = buf.len().min(remaining);
+    match reader.read(&mut buf[..to_read]) {
+        Ok(0) => {
+            if data.is_empty() {
+                ReadStep::Done(Err(anyhow::anyhow!("Clipboard payload was empty")))
+            } else {
+                ReadStep::Done(Ok(std::mem::take(data)))
+            }
+        }
+        Ok(n) => {
+            data.extend_from_slice(&buf[..n]);
+            if data.len() > limit {
+                ReadStep::Done(Err(anyhow::anyhow!(
+                    "Clipboard payload exceeded {limit} bytes"
+                )))
+            } else {
+                ReadStep::Continue
+            }
+        }
+        Err(error)
+            if error.kind() == std::io::ErrorKind::WouldBlock
+                || error.kind() == std::io::ErrorKind::Interrupted =>
+        {
+            if condition_err {
+                ReadStep::Done(Err(anyhow::anyhow!("Clipboard pipe error: {error}")))
+            } else {
+                ReadStep::Continue
+            }
+        }
+        Err(error) => ReadStep::Done(Err(error.into())),
+    }
+}
+
+fn write_chunk(
+    writer: &mut impl Write,
+    data: &[u8],
+    offset: &mut usize,
+    condition_err: bool,
+) -> WriteStep {
+    if *offset >= data.len() {
+        return WriteStep::Done(Ok(()));
+    }
+    let end = (*offset + WRITE_CHUNK_BYTES).min(data.len());
+    match writer.write(&data[*offset..end]) {
+        Ok(0) => WriteStep::Done(Err(anyhow::anyhow!("Clipboard pipe closed while writing"))),
+        Ok(n) => {
+            *offset += n;
+            if *offset >= data.len() {
+                WriteStep::Done(Ok(()))
+            } else {
+                WriteStep::Continue
+            }
+        }
+        Err(error)
+            if error.kind() == std::io::ErrorKind::WouldBlock
+                || error.kind() == std::io::ErrorKind::Interrupted =>
+        {
+            if condition_err {
+                WriteStep::Done(Err(anyhow::anyhow!("Clipboard pipe error: {error}")))
+            } else {
+                WriteStep::Continue
+            }
+        }
+        Err(error) => WriteStep::Done(Err(error.into())),
+    }
+}
+
+fn read_fd_async(
+    mut file: std::fs::File,
+    limit: usize,
+    timeout: Duration,
+    on_done: impl FnOnce(Result<Vec<u8>>) + 'static,
+) {
+    use std::os::fd::AsRawFd;
+
+    let raw_fd = file.as_raw_fd();
+    let on_done = Rc::new(RefCell::new(Some(on_done)));
+    let timer_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let source_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let mut data = Vec::new();
+
+    let on_done_io = on_done.clone();
+    let timer_io = timer_slot.clone();
+    let source_io = source_slot.clone();
+    let condition = glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR;
+    // Keep `file` owned by this closure so GLib removes the poll fd before dropping/closing it.
+    let source_id = glib_unix::unix_fd_add_local(raw_fd, condition, move |_, cond| {
+        match read_chunk_bounded(
+            &mut file,
+            &mut data,
+            limit,
+            cond.contains(glib::IOCondition::ERR),
+        ) {
+            ReadStep::Continue => glib::ControlFlow::Continue,
+            ReadStep::Done(result) => {
+                source_io.borrow_mut().take();
+                let timer = timer_io.borrow_mut().take();
+                if let Some(timer) = timer {
+                    timer.remove();
+                }
+                let callback = on_done_io.borrow_mut().take();
+                if let Some(callback) = callback {
+                    callback(result);
+                }
+                glib::ControlFlow::Break
+            }
+        }
+    });
+    *source_slot.borrow_mut() = Some(source_id);
+
+    let timer_self = timer_slot.clone();
+    let timer_id = glib::timeout_add_local_once(timeout, move || {
+        timer_self.borrow_mut().take();
+        // Removing the fd source drops the closure and closes `file` after unregistering poll.
+        let source = source_slot.borrow_mut().take();
+        if let Some(source) = source {
+            source.remove();
+        }
+        let callback = on_done.borrow_mut().take();
+        if let Some(callback) = callback {
+            callback(Err(anyhow::anyhow!("Timed out reading clipboard pipe")));
+        }
+    });
+    *timer_slot.borrow_mut() = Some(timer_id);
+}
+
+fn write_fd_async(
+    mut file: std::fs::File,
+    data: Vec<u8>,
+    timeout: Duration,
+    on_done: impl FnOnce(Result<()>) + 'static,
+) {
+    use std::os::fd::AsRawFd;
+
+    let raw_fd = file.as_raw_fd();
+    let on_done = Rc::new(RefCell::new(Some(on_done)));
+    let timer_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let source_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let mut offset = 0usize;
+
+    let on_done_io = on_done.clone();
+    let timer_io = timer_slot.clone();
+    let source_io = source_slot.clone();
+    let condition = glib::IOCondition::OUT | glib::IOCondition::HUP | glib::IOCondition::ERR;
+    // Keep `file` owned by this closure so GLib removes the poll fd before dropping/closing it.
+    let source_id =
+        glib_unix::unix_fd_add_local(raw_fd, condition, move |_, cond| {
+            match write_chunk(
+                &mut file,
+                &data,
+                &mut offset,
+                cond.contains(glib::IOCondition::ERR),
+            ) {
+                WriteStep::Continue => glib::ControlFlow::Continue,
+                WriteStep::Done(result) => {
+                    source_io.borrow_mut().take();
+                    if let Some(timer) = timer_io.borrow_mut().take() {
+                        timer.remove();
+                    }
+                    if let Some(callback) = on_done_io.borrow_mut().take() {
+                        callback(result);
+                    }
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+    *source_slot.borrow_mut() = Some(source_id);
+
+    let timer_self = timer_slot.clone();
+    let timer_id = glib::timeout_add_local_once(timeout, move || {
+        timer_self.borrow_mut().take();
+        // Removing the fd source drops the closure and closes `file` after unregistering poll.
+        let source = source_slot.borrow_mut().take();
+        if let Some(source) = source {
+            source.remove();
+        }
+        let callback = on_done.borrow_mut().take();
+        if let Some(callback) = callback {
+            callback(Err(anyhow::anyhow!("Timed out writing clipboard pipe")));
+        }
+    });
+    *timer_slot.borrow_mut() = Some(timer_id);
 }
 
 fn empty_options() -> glib::Variant {
@@ -554,32 +745,58 @@ impl Portal {
         self.clipboard_generation.set(generation);
         let weak = Rc::downgrade(self);
         let connection = self.connection.clone();
-        glib::MainContext::default().spawn_local(async move {
-            let Ok(session_path) = ObjectPath::try_from(current.as_str()) else {
-                return;
-            };
-            if has_secret_hint
-                && let Ok(bytes) =
-                    read_portal_mime(&connection, &session_path, PASSWORD_MANAGER_HINT, 512).await
-                && bytes == b"secret"
-            {
-                return;
-            }
-            let Ok(bytes) =
-                read_portal_mime(&connection, &session_path, mime, MAX_ITEM_BYTES).await
-            else {
-                return;
-            };
-            let Some(portal) = weak.upgrade() else {
-                return;
-            };
-            if generation != portal.clipboard_generation.get() {
-                return;
-            }
-            if let Ok(item) = Item::new(kind, bytes) {
-                (portal.on_clipboard)(item, initial);
-            }
-        });
+        let Ok(session_path) = ObjectPath::try_from(current.as_str()) else {
+            return;
+        };
+        let read_payload = move |connection: gio::DBusConnection,
+                                 session_path: ObjectPath,
+                                 weak: std::rc::Weak<Self>| {
+            read_portal_mime(
+                connection,
+                session_path,
+                mime,
+                MAX_ITEM_BYTES,
+                move |result| {
+                    let bytes = match result {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            eprintln!("WinV Wayland SelectionRead ({mime}) failed: {error}");
+                            return;
+                        }
+                    };
+                    let Some(portal) = weak.upgrade() else {
+                        return;
+                    };
+                    if generation != portal.clipboard_generation.get() {
+                        return;
+                    }
+                    match Item::new(kind, bytes) {
+                        Ok(item) => (portal.on_clipboard)(item, initial),
+                        Err(error) => eprintln!("WinV Wayland clipboard item rejected: {error}"),
+                    }
+                },
+            );
+        };
+        if has_secret_hint {
+            let conn_next = connection.clone();
+            let path_next = session_path.clone();
+            read_portal_mime(
+                connection,
+                session_path,
+                PASSWORD_MANAGER_HINT,
+                512,
+                move |result| {
+                    if let Ok(bytes) = result
+                        && bytes == b"secret"
+                    {
+                        return;
+                    }
+                    read_payload(conn_next, path_next, weak);
+                },
+            );
+        } else {
+            read_payload(connection, session_path, weak);
+        }
     }
 
     fn handle_selection_transfer(self: &Rc<Self>, params: &glib::Variant) {
@@ -621,20 +838,28 @@ impl Portal {
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|(reply, fd_list)| extract_fd(&reply, fd_list));
-            let ok = match write_fd {
+            match write_fd {
                 Ok(file) => {
                     let bytes = item.data;
-                    gio::spawn_blocking(move || write_all_bytes(file, &bytes))
-                        .await
-                        .unwrap_or(false)
+                    write_fd_async(file, bytes, PIPE_IO_TIMEOUT, move |result| {
+                        let ok = match result {
+                            Ok(()) => true,
+                            Err(error) => {
+                                eprintln!("WinV Wayland SelectionWrite stream failed: {error}");
+                                false
+                            }
+                        };
+                        if let Some(portal) = weak.upgrade() {
+                            portal.finish_selection_write(&current, serial, ok);
+                        }
+                    });
                 }
                 Err(error) => {
                     eprintln!("WinV Wayland SelectionWrite failed: {error}");
-                    false
+                    if let Some(portal) = weak.upgrade() {
+                        portal.finish_selection_write(&current, serial, false);
+                    }
                 }
-            };
-            if let Some(portal) = weak.upgrade() {
-                portal.finish_selection_write(&current, serial, ok);
             }
         });
     }
@@ -772,31 +997,35 @@ impl Drop for Portal {
     }
 }
 
-async fn read_portal_mime(
-    connection: &gio::DBusConnection,
-    session_path: &ObjectPath,
-    mime_type: &str,
+fn read_portal_mime(
+    connection: gio::DBusConnection,
+    session_path: ObjectPath,
+    mime_type: &'static str,
     limit: usize,
-) -> Result<Vec<u8>> {
-    let params = (session_path.clone(), mime_type).to_variant();
-    let (reply, fd_list) = connection
-        .call_with_unix_fd_list_future(
-            Some(PORTAL_BUS),
-            PORTAL_PATH,
-            CLIPBOARD_IFACE,
-            "SelectionRead",
-            Some(&params),
-            Some(glib::VariantTy::new("(h)").unwrap()),
-            gio::DBusCallFlags::NONE,
-            5000,
-            None::<&UnixFDList>,
-        )
-        .await?;
-    let file = extract_fd(&reply, fd_list)?;
-    gio::spawn_blocking(move || read_bounded(file, limit))
-        .await
-        .map_err(|_| anyhow::anyhow!("Clipboard read task failed"))?
-        .context("Clipboard payload was empty or exceeded limit")
+    on_done: impl FnOnce(Result<Vec<u8>>) + 'static,
+) {
+    glib::MainContext::default().spawn_local(async move {
+        let params = (session_path, mime_type).to_variant();
+        let file = connection
+            .call_with_unix_fd_list_future(
+                Some(PORTAL_BUS),
+                PORTAL_PATH,
+                CLIPBOARD_IFACE,
+                "SelectionRead",
+                Some(&params),
+                Some(glib::VariantTy::new("(h)").unwrap()),
+                gio::DBusCallFlags::NONE,
+                5000,
+                None::<&UnixFDList>,
+            )
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|(reply, fd_list)| extract_fd(&reply, fd_list));
+        match file {
+            Ok(file) => read_fd_async(file, limit, PIPE_IO_TIMEOUT, on_done),
+            Err(error) => on_done(Err(error)),
+        }
+    });
 }
 
 #[cfg(test)]
@@ -854,10 +1083,169 @@ mod tests {
     }
 
     #[test]
-    fn read_bounded_rejects_empty_and_oversized() {
-        assert_eq!(read_bounded(&b""[..], 8), None);
-        assert_eq!(read_bounded(&b"hello"[..], 8), Some(b"hello".to_vec()));
-        assert_eq!(read_bounded(&b"123456789"[..], 8), None);
+    fn read_chunk_handles_nonblocking_empty_and_oversized() {
+        use std::collections::VecDeque;
+
+        struct ScriptedReader(VecDeque<std::io::Result<Vec<u8>>>);
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.pop_front().unwrap_or(Ok(Vec::new())) {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
+
+        let mut reader = ScriptedReader(VecDeque::from([
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            Ok(b"hel".to_vec()),
+            Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            Ok(b"lo".to_vec()),
+            Ok(Vec::new()),
+        ]));
+        let mut data = Vec::new();
+        assert!(matches!(
+            read_chunk_bounded(&mut reader, &mut data, 8, false),
+            ReadStep::Continue
+        ));
+        assert!(matches!(
+            read_chunk_bounded(&mut reader, &mut data, 8, false),
+            ReadStep::Continue
+        ));
+        assert!(matches!(
+            read_chunk_bounded(&mut reader, &mut data, 8, false),
+            ReadStep::Continue
+        ));
+        assert!(matches!(
+            read_chunk_bounded(&mut reader, &mut data, 8, false),
+            ReadStep::Continue
+        ));
+        match read_chunk_bounded(&mut reader, &mut data, 8, false) {
+            ReadStep::Done(Ok(bytes)) => assert_eq!(bytes, b"hello"),
+            _ => panic!("expected complete payload"),
+        }
+
+        let mut empty = ScriptedReader(VecDeque::from([Ok(Vec::new())]));
+        assert!(matches!(
+            read_chunk_bounded(&mut empty, &mut Vec::new(), 8, false),
+            ReadStep::Done(Err(_))
+        ));
+
+        let mut big = ScriptedReader(VecDeque::from([Ok(b"123456789".to_vec())]));
+        assert!(matches!(
+            read_chunk_bounded(&mut big, &mut Vec::new(), 8, false),
+            ReadStep::Done(Err(_))
+        ));
+
+        let mut stalled = ScriptedReader(VecDeque::from([Err(std::io::Error::from(
+            std::io::ErrorKind::WouldBlock,
+        ))]));
+        assert!(matches!(
+            read_chunk_bounded(&mut stalled, &mut Vec::new(), 8, true),
+            ReadStep::Done(Err(_))
+        ));
+    }
+
+    #[test]
+    fn write_chunk_handles_partial_and_nonblocking() {
+        struct PartialWriter {
+            out: Vec<u8>,
+            pending_would_block: bool,
+        }
+        impl Write for PartialWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.pending_would_block {
+                    self.pending_would_block = false;
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
+                let n = buf.len().min(3);
+                self.out.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = PartialWriter {
+            out: Vec::new(),
+            pending_would_block: true,
+        };
+        let payload = b"abcdefg";
+        let mut offset = 0;
+        assert!(matches!(
+            write_chunk(&mut writer, payload, &mut offset, false),
+            WriteStep::Continue
+        ));
+        assert!(matches!(
+            write_chunk(&mut writer, payload, &mut offset, false),
+            WriteStep::Continue
+        ));
+        assert!(matches!(
+            write_chunk(&mut writer, payload, &mut offset, false),
+            WriteStep::Continue
+        ));
+        assert!(matches!(
+            write_chunk(&mut writer, payload, &mut offset, false),
+            WriteStep::Done(Ok(()))
+        ));
+        assert_eq!(writer.out, payload);
+    }
+
+    #[test]
+    fn async_pipe_transfers_large_image_payload() -> Result<()> {
+        let (reader, writer) = std::io::pipe()?;
+        let read_file: std::fs::File = std::os::fd::OwnedFd::from(reader).into();
+        let write_file: std::fs::File = std::os::fd::OwnedFd::from(writer).into();
+        // Larger than the default 64 KiB Linux pipe buffer, like a real PNG screenshot.
+        let mut expected = vec![0x89, b'P', b'N', b'G'];
+        expected.extend((0..384 * 1024).map(|i| (i % 251) as u8));
+
+        let main_loop = glib::MainLoop::new(None, false);
+        let received = Rc::new(RefCell::new(None::<Result<Vec<u8>>>));
+        let sent = Rc::new(RefCell::new(None::<Result<()>>));
+
+        let loop_r = main_loop.clone();
+        let received_slot = received.clone();
+        let sent_check = sent.clone();
+        read_fd_async(
+            read_file,
+            MAX_ITEM_BYTES,
+            Duration::from_secs(5),
+            move |res| {
+                *received_slot.borrow_mut() = Some(res);
+                if sent_check.borrow().is_some() {
+                    loop_r.quit();
+                }
+            },
+        );
+
+        let loop_w = main_loop.clone();
+        let sent_slot = sent.clone();
+        let received_check = received.clone();
+        write_fd_async(
+            write_file,
+            expected.clone(),
+            Duration::from_secs(5),
+            move |res| {
+                *sent_slot.borrow_mut() = Some(res);
+                if received_check.borrow().is_some() {
+                    loop_w.quit();
+                }
+            },
+        );
+
+        main_loop.run();
+        assert!(sent.borrow().as_ref().unwrap().is_ok());
+        assert_eq!(
+            received.borrow().as_ref().unwrap().as_ref().unwrap(),
+            &expected
+        );
+        Ok(())
     }
 
     #[test]
